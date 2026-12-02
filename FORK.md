@@ -113,13 +113,13 @@ CLI 在发送前解析相对路径，包括 Windows 的 `C:session.json` 盘符�
 
 会话文件 v3 保存每个标签的分屏树、前序 pane 列表、当前 pane 和 zoom，并记录原始 domain 与应用 domain 包装前的启动命令。目标尺寸改变时按比例计算分屏并限制在两侧可用格数内。分别报告失败的 tab 和 pane。旧 v1/v2 文件仍可读取，已包装的旧命令按原样启动，避免重复套用 ExecDomain 或 WSL。
 
-Agent 集成通过通用 user vars 完成：`agent.restore_argv`（JSON argv，**整条替换** pane 的启动命令）、`agent.shutdown`（非空表示参与优雅关闭）、`agent.session_id`（诊断用）。mux/CLI 不包含 Claude 专用字段。恢复命令由白名单重建：保留 argv[0] 与 `--settings`/`--effort`/`--model`/`--permission-mode`/`--dangerously-skip-permissions`/`--add-dir`（含 `=` 写法），最后追加 `--resume <id>`；`-c`、`--continue`、`--resume`、`--session-id`、`--fork-session`、位置 prompt 和未知 flag 一律丢弃，避免重复重启时累积 `--resume` 或重放首条 prompt。命令词是裸 `claude` 且未带权限 flag 时不加引号，交给交互式 zsh 的 `claude` alias 补上 `--dangerously-skip-permissions`（yolo 会话因此保持 yolo）；完整路径或已带权限 flag 的 argv 会加引号，避免 alias 再补一次造成重复。
+Agent 集成通过通用 user vars 完成：`agent.name`（如 `agy`）、`agent.restore_argv`（JSON argv，**整条替换** pane 的启动命令）、`agent.shutdown`（非空表示参与优雅关闭）、`agent.session_id`（诊断用）。mux/CLI 不包含 Claude 专用字段。agy 没有 SessionEnd hook，正常退出后其 `agent.*` 不会被清除：`save-workspace` 遇到 `agent.name=agy` 而 pane 前台进程已不是 agy 时，从快照中丢弃 `agent.name`/`agent.session_id`/`agent.shutdown`/`agent.restore_argv`/`agent.resume_args`，避免把已结束的会话误恢复；前台进程无法读取时保留变量。恢复命令由白名单重建：保留 argv[0] 与 `--settings`/`--effort`/`--model`/`--permission-mode`/`--dangerously-skip-permissions`/`--add-dir`（含 `=` 写法），最后追加 `--resume <id>`；`-c`、`--continue`、`--resume`、`--session-id`、`--fork-session`、位置 prompt 和未知 flag 一律丢弃，避免重复重启时累积 `--resume` 或重放首条 prompt。命令词是裸 `claude` 且未带权限 flag 时不加引号，交给交互式 zsh 的 `claude` alias 补上 `--dangerously-skip-permissions`（yolo 会话因此保持 yolo）；完整路径或已带权限 flag 的 argv 会加引号，避免 alias 再补一次造成重复。
 
 `agent.*` 是宿主保留命名空间：OSC 1337 `SetUserVar` 对 `agent.` 前缀的名字直接丢弃，防止不可信终端输出注入恢复命令；只有 `set-user-var`（mux PDU）能写。`agent_state` 不受影响。恢复时不再把 user vars 写回新 pane，新进程自己的 SessionStart 会重新发布。用 `agent.restore_argv` 启动的 pane，其 `SpawnInfo` 记录保存时的基础 argv，避免重复 save/restore 累积参数。
 
 `agent.resume_args` 已废弃：restore 忽略并记日志（同时存在 `agent.restore_argv` 时降为 debug，只有它单独存在时才 warning，因为那时会话无法恢复）。`--legacy-claude-pending` 一次性适配器已删除；旧 hook 记录的会话由 `session-tabs.sh republish` 在重启前转换成 `agent.restore_argv`（republish 只写这一个变量：旧 hook 已经写过 name/session_id/shutdown，给崩溃后的普通 shell 补 shutdown 会让 close-agent-sessions 空等超时）。
 
-`close-agent-sessions` 批量发送 Esc → Ctrl+C → `/exit\r`。发送每一阶段前重新确认 pane、原会话和 `agent.shutdown`，会话退出后停止发送。`--timeout-seconds` 接受 1 到 3600。`--force` 允许调用方在超时时继续，关闭动作由调用方负责。
+`close-agent-sessions` 批量发送 Esc → Ctrl+C → `/exit\r`。发送每一阶段前重新确认 pane、原会话和 `agent.shutdown`，会话退出后停止发送。Claude Code 以 SessionEnd 清除 user vars 作为退出信号；agy 没有 SessionEnd，改以前台进程名是否仍为 `agy`/`agy.exe` 判断，退出后立即结束等待。`--timeout-seconds` 接受 1 到 3600。`--force` 允许调用方在超时时继续，关闭动作由调用方负责。
 
 `CODEC_VERSION` 为 49。新 CLI 能使用旧协议连接 codec 48 的运行实例来保存、追加恢复及优雅关闭。安全替换要求服务端支持 codec 49。保存结果报告 `panes` 和 `skipped`，恢复结果报告 `failed`、`failed_panes` 和 `replaced`，部分恢复返回非零。`wezterm cli list` 的 `window_index` 按 `WindowId` 排序，`tab_index` 对应标签栏顺序。
 
