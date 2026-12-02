@@ -43,6 +43,7 @@ pub const AGENT_RESTORE_ARGV: &str = "agent.restore_argv";
 /// Obsolete append-style resume variable; ignored on restore.
 pub const AGENT_RESUME_ARGS: &str = "agent.resume_args";
 pub const AGENT_SHUTDOWN: &str = "agent.shutdown";
+pub const AGENT_NAME: &str = "agent.name";
 const AGENT_SESSION_ID: &str = "agent.session_id";
 const SESSION_VERSION: u32 = 3;
 const HOST_DOMAIN: &str = "local";
@@ -260,6 +261,22 @@ mod tests {
     fn empty_argv_uses_default_shell() {
         let pane = pane_with_vars(&[], &[]);
         assert!(command_for(&pane).is_none());
+    }
+
+    #[test]
+    fn agy_foreground_activity_follows_the_process_name() {
+        let agy = Some("agy".to_string());
+        assert!(agent_foreground_active(agy.as_ref(), Some("agy")));
+        assert!(agent_foreground_active(agy.as_ref(), Some("/home/u/.local/bin/agy")));
+        assert!(agent_foreground_active(agy.as_ref(), Some("C:\\Tools\\agy.exe")));
+        assert!(agent_foreground_active(agy.as_ref(), None));
+        assert!(!agent_foreground_active(agy.as_ref(), Some("zsh")));
+        assert!(!agent_foreground_active(agy.as_ref(), Some("/bin/zsh")));
+
+        let claude = Some("claude".to_string());
+        // Claude clears its vars from SessionEnd; the process check is agy-only.
+        assert!(agent_foreground_active(claude.as_ref(), Some("zsh")));
+        assert!(agent_foreground_active(None, Some("zsh")));
     }
 
     #[test]
@@ -736,20 +753,45 @@ fn truthy(value: Option<&String>) -> bool {
     matches!(value.map(|v| v.as_str()), Some("1" | "true" | "yes"))
 }
 
+/// agy has no SessionEnd lifecycle hook, so its pane keeps `agent.shutdown`
+/// and `agent.restore_argv` after the conversation ends. The pane's foreground
+/// process is the exit signal: once agy is gone the pane is a plain shell (or
+/// dead, which the caller already handles).
+fn is_agy_executable(name: &str) -> bool {
+    let base = name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(name);
+    base.eq_ignore_ascii_case("agy") || base.eq_ignore_ascii_case("agy.exe")
+}
+
+/// Unknown foreground information keeps the old behaviour (target the pane),
+/// so a platform that cannot report the process never drops a live session.
+fn agent_foreground_active(name: Option<&String>, foreground: Option<&str>) -> bool {
+    if name.map(String::as_str) != Some("agy") {
+        return true;
+    }
+    foreground.is_none_or(is_agy_executable)
+}
+
 fn shutdown_identity(pane: &Arc<dyn Pane>) -> Option<(Option<String>, Option<String>)> {
     if pane.is_dead() {
         return None;
     }
     let mut vars = pane.copy_user_vars();
-    truthy(vars.get(AGENT_SHUTDOWN)).then(|| {
-        let session = vars.remove(AGENT_SESSION_ID);
-        let command = if session.is_none() {
-            vars.remove(AGENT_RESTORE_ARGV)
-        } else {
-            None
-        };
-        (session, command)
-    })
+    if !truthy(vars.get(AGENT_SHUTDOWN)) {
+        return None;
+    }
+    if vars.get(AGENT_NAME).map(String::as_str) == Some("agy") {
+        let foreground = pane.get_foreground_process_name(CachePolicy::FetchImmediate);
+        if !agent_foreground_active(vars.get(AGENT_NAME), foreground.as_deref()) {
+            return None;
+        }
+    }
+    let session = vars.remove(AGENT_SESSION_ID);
+    let command = if session.is_none() {
+        vars.remove(AGENT_RESTORE_ARGV)
+    } else {
+        None
+    };
+    Some((session, command))
 }
 
 fn restore_argv(user_vars: &BTreeMap<String, String>) -> Option<Vec<String>> {
@@ -855,10 +897,28 @@ fn pane_state(pane: &Arc<dyn Pane>) -> Option<PaneState> {
     .as_ref()
     .and_then(path_string)
     .or_else(|| spawn.cwd.clone());
-    let user_vars = pane
+    let mut user_vars = pane
         .copy_user_vars()
         .into_iter()
         .collect::<BTreeMap<_, _>>();
+    // Do not let a stale agy record resume a conversation after the user has
+    // exited it: the pane is now a shell (or another program) even though its
+    // last agent vars were never cleared.
+    if !agent_foreground_active(
+        user_vars.get(AGENT_NAME),
+        pane.get_foreground_process_name(CachePolicy::FetchImmediate)
+            .as_deref(),
+    ) {
+        for key in [
+            AGENT_NAME,
+            AGENT_SESSION_ID,
+            AGENT_SHUTDOWN,
+            AGENT_RESTORE_ARGV,
+            AGENT_RESUME_ARGS,
+        ] {
+            user_vars.remove(key);
+        }
+    }
     Some(PaneState {
         cwd,
         argv: spawn.argv.clone(),
