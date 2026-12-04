@@ -52,6 +52,10 @@ pub enum OperatingSystemCommand {
     ResetColors(Vec<u8>),
     RxvtExtension(Vec<String>),
     ConEmuProgress(Progress),
+    /// OSC 7501: program lifecycle status reported by the program itself.
+    /// Codex CLI uses `state=<idle|working|blocked|done|error>:app=<name>`,
+    /// optionally with `kind=` and an `id=` for dialog-scoped records.
+    ProgramStatus(String),
 
     Unspecified(Vec<Vec<u8>>),
 }
@@ -351,6 +355,7 @@ impl OperatingSystemCommand {
                 single_string!(SystemNotification)
             }
             SetCurrentWorkingDirectory => single_string!(CurrentWorkingDirectory),
+            ProgramStatus => single_string!(ProgramStatus),
             ITermProprietary => {
                 self::ITermProprietary::parse(osc).map(OperatingSystemCommand::ITermProprietary)
             }
@@ -499,6 +504,7 @@ osc_entries!(
     RxvtProprietary = "777",
     FinalTermSemanticPrompt = "133",
     ITermProprietary = "1337",
+    ProgramStatus = "7501",
     /// Here the "Sun" suffix comes from the table in
     /// <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Miscellaneous>
     /// that lays out various window related escape sequences.
@@ -583,6 +589,7 @@ impl Display for OperatingSystemCommand {
             QuerySelection(s) => write!(f, "52;{};?", s)?,
             SetSelection(s, val) => write!(f, "52;{};{}", s, base64_encode(val))?,
             SystemNotification(s) => write!(f, "9;{}", s)?,
+            ProgramStatus(s) => single_string!(ProgramStatus, s),
             ITermProprietary(i) => i.fmt(f)?,
             FinalTermSemanticPrompt(i) => i.fmt(f)?,
             ResetColors(colors) => {
@@ -1742,6 +1749,29 @@ mod test {
         assert_eq!(
             parse(&["9", "4", "4"], "\x1b]9;4;4\x1b\\"),
             OperatingSystemCommand::ConEmuProgress(Progress::Paused)
+        );
+    }
+
+    #[test]
+    fn program_status() {
+        assert_eq!(
+            parse(
+                &["7501", "state=working:app=codex"],
+                "\x1b]7501;state=working:app=codex\x1b\\"
+            ),
+            OperatingSystemCommand::ProgramStatus("state=working:app=codex".into())
+        );
+        assert_eq!(
+            parse(
+                &["7501", "state=clear:id=startup/trust"],
+                "\x1b]7501;state=clear:id=startup/trust\x1b\\"
+            ),
+            OperatingSystemCommand::ProgramStatus("state=clear:id=startup/trust".into())
+        );
+        // A missing payload is malformed rather than an empty status.
+        assert_eq!(
+            parse(&["7501"], "\x1b]7501\x1b\\"),
+            OperatingSystemCommand::Unspecified(vec![b"7501".to_vec()])
         );
     }
 

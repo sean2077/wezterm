@@ -1396,3 +1396,57 @@ fn osc_cannot_set_reserved_agent_user_vars() {
         Some("hello")
     );
 }
+
+#[test]
+fn osc_7501_maps_program_status_to_agent_state() {
+    let mut term = TestTerm::new(2, 20, 0);
+
+    term.print("\x1b]7501;state=working:app=codex\x1b\\");
+    assert_eq!(
+        term.term.user_vars().get("agent_state").map(String::as_str),
+        Some("running")
+    );
+
+    term.print("\x1b]7501;state=blocked:kind=permission:app=codex\x1b\\");
+    assert!(
+        term.term
+            .user_vars()
+            .get("agent_state")
+            .is_some_and(|value| value.starts_with("waiting:")),
+        "blocked must become a timestamped waiting state"
+    );
+
+    term.print("\x1b]7501;state=done:app=codex\x1b\\");
+    assert!(term
+        .term
+        .user_vars()
+        .get("agent_state")
+        .is_some_and(|value| value.starts_with("done:")));
+
+    term.print("\x1b]7501;state=error:app=codex\x1b\\");
+    assert!(term
+        .term
+        .user_vars()
+        .get("agent_state")
+        .is_some_and(|value| value.starts_with("error:")));
+
+    // A dialog-scoped record can request attention and clear it again.
+    term.print("\x1b]7501;state=blocked:kind=permission:app=codex:id=startup/trust\x1b\\");
+    assert!(term
+        .term
+        .user_vars()
+        .get("agent_state")
+        .is_some_and(|value| value.starts_with("waiting:")));
+    term.print("\x1b]7501;state=clear:id=startup/trust\x1b\\");
+    assert!(!term.term.user_vars().contains_key("agent_state"));
+
+    // idle clears the badge, and unknown states must not overwrite it.
+    term.print("\x1b]7501;state=working:app=codex\x1b\\");
+    term.print("\x1b]7501;state=future-state:app=codex\x1b\\");
+    assert_eq!(
+        term.term.user_vars().get("agent_state").map(String::as_str),
+        Some("running")
+    );
+    term.print("\x1b]7501;state=idle:app=codex\x1b\\");
+    assert!(!term.term.user_vars().contains_key("agent_state"));
+}
