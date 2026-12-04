@@ -10,6 +10,7 @@ use ordered_float::NotNan;
 use std::fmt::Write;
 use std::io::Write as _;
 use std::ops::{Deref, DerefMut};
+use std::time::{SystemTime, UNIX_EPOCH};
 use termwiz::input::KeyboardEncoding;
 use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 use url::Url;
@@ -1100,6 +1101,62 @@ impl<'a> Performer<'a> {
                     self.progress = prog.clone();
                     if let Some(handler) = self.alert_handler.as_mut() {
                         handler.alert(Alert::Progress(prog));
+                    }
+                }
+            }
+            OperatingSystemCommand::ProgramStatus(status) => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0);
+                self.apply_program_status(&status, now);
+            }
+        }
+    }
+
+    /// Translate the generic OSC 7501 program status into the pane's
+    /// `agent_state` user var, which drives the tab badge and waiting ring.
+    ///
+    /// - `working` -> running, without a timestamp: a long turn must not expire
+    /// - `blocked` -> waiting:epoch, so the badge and ring share their TTL
+    /// - `done`/`error` -> state:epoch, so the badge fades like other agents
+    /// - `idle`/`clear` -> unset
+    ///
+    /// Unknown states are ignored so a newer sender cannot corrupt the badge.
+    fn apply_program_status(&mut self, payload: &str, now: u64) {
+        let state = payload
+            .split(':')
+            .find_map(|field| field.strip_prefix("state="));
+        let value = match state {
+            Some("working") => Some("running".to_string()),
+            Some("blocked") => Some(format!("waiting:{now}")),
+            Some("done") => Some(format!("done:{now}")),
+            Some("error") => Some(format!("error:{now}")),
+            Some("idle") | Some("clear") => None,
+            _ => return,
+        };
+
+        let name = "agent_state";
+        match value {
+            Some(value) => {
+                if self.user_vars.get(name) == Some(&value) {
+                    return;
+                }
+                self.user_vars.insert(name.to_string(), value.clone());
+                if let Some(handler) = self.alert_handler.as_mut() {
+                    handler.alert(Alert::SetUserVar {
+                        name: name.to_string(),
+                        value,
+                    });
+                }
+            }
+            None => {
+                if self.user_vars.remove(name).is_some() {
+                    if let Some(handler) = self.alert_handler.as_mut() {
+                        handler.alert(Alert::SetUserVar {
+                            name: name.to_string(),
+                            value: String::new(),
+                        });
                     }
                 }
             }

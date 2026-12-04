@@ -23,6 +23,7 @@
 | gui: add an opt-in uniform fancy tab bar width | 自用 | — | 上游提供等价的标签栏布局选项后可删 |
 | gui: make the fancy tab bar border width configurable | 自用 | — | 上游提供等价的标签栏边框宽度选项后可删 |
 | gui: ring tabs whose panes are waiting for input | 自用 | — | 上游提供按 user var 高亮标签栏边框的能力后可删 |
+| term: map OSC 7501 program status to the `agent_state` badge | 自用 | — | 上游解析 OSC 7501 后可删 |
 | gui: outline the active tab and light up waiting tabs | 自用 | — | 上游提供活动 tab 门框/标签栏分隔线与按状态高亮的能力后可删 |
 | gui: color the tab bar separator with the active tab's accent | 自用 | — | 同上（依赖上一条） |
 | gui: draw macOS-style traffic light window buttons | 自用 | — | 上游在非 macOS 平台支持 `integrated_title_button_style = "MacOsNative"` 时可删 |
@@ -60,6 +61,8 @@ alt screen 滚动条：WezTerm 在 `enable_scroll_bar` 打开时始终绘制右�
 `config.tab_bar_tab_border_width` 控制 fancy 标签栏每个 tab 的四边边框宽度，默认 `1px`（与上游一致），支持 `"2px"`、`"1.5pt"` 等 Dimension 写法，`pt` 会按显示 DPI 缩放。上游只有非活动 tab 的右边框可见（颜色取 `colors.tab_bar.inactive_tab_edge`），其余三边使用 tab 自身背景色；调大后该分隔线随之加粗。hover 时这条边线现在也会保留，颜色改用此前已定义但从未被渲染读取的 `colors.tab_bar.inactive_tab_edge_hover`。改宽度只需改配置，不需要重新编译。
 
 `colors.tab_bar.waiting_tab_edge`（默认 `#ff9500`）让任意 pane 的 `agent_state` user var 为 `waiting`（可带 `:epoch` 后缀）的 tab 显示一圈细边框（线宽同 `tab_bar_tab_border_width`）；远离终端内容的一侧（顶部标签栏为上边）在两个圆角之间加一条约 3 逻辑像素的指示灯条，框外再画最多 3 层逐渐变淡的光晕（不透明度 0.5/0.26/0.12，每层约 1 逻辑像素，层数受 tab 与标签栏边缘之间的空间限制）。灯条和光晕的颜色由 `colors.tab_bar.waiting_tab_glow` 控制，默认与 `waiting_tab_edge` 相同。活动、非活动和 hover 三种状态都生效，`running`/`done`/`error` 不触发。判定与 Lua 徽章一致：遍历 mux tab 的真实 pane（`iter_panes_ignoring_zoom`，忽略 zoom 和 GUI overlay），任一 waiting 即高亮。状态变化会进入 `TabEntry` 并参与缓存比较，user var 更新后立即触发重绘。`config.tab_bar_waiting_ttl_seconds`（默认 0，关闭，保持上游行为）开启后，带 `:epoch` 的 waiting 值超过该秒数即不再点亮等待环；不带 epoch 的值不受影响。TTL 到期本身没有事件：每次重建标题时会记下最早的到期时刻（墙钟 `SystemTime`，不随重建漂移），最早的截止时刻变化时替换该窗口的独立定时器。无效时间戳会被忽略，到期时重新构建标签栏。这条路径不经过只在窗口聚焦时运行的动画帧调度，因此未聚焦（包括后台）的窗口也会按时熄灭；聚焦只会额外触发一次普通重建。
+
+OSC 7501（Codex CLI 的上报协议，`state=<idle|working|blocked|done|error>:app=codex`，可带 `kind=` 与对话框作用域的 `id=`）在 term 层解析后写入同一个 `agent_state` user var：`working` → `running`（不带时间戳，长回合不会过期）、`blocked` → `waiting:<epoch>`、`done`/`error` → 对应状态加时间戳，`idle`/`clear` → 清除。未知状态直接忽略，不覆盖已有徽章；`state=clear:id=...` 会清除对话框作用域的状态。这样 Codex 的标签徽章、右侧计数和等待环与 Claude/agy 走同一套渲染，不依赖 hook 或标题文本。
 
 `colors.tab_bar.active_tab_edge`（默认不设置，即保持上游外观）设置后，标签栏靠近终端内容的一侧画一条贯穿整个窗口的分隔线，并在活动 tab 处折成左、上、右三边的门框（Chrome 式）；底边断开，活动 tab 与内容区连在一起。活动 tab 同时处于 waiting 时，门框和整条分隔线都改用 `waiting_tab_edge` 的颜色（分隔线跟着门框变色，外张弧处没有色差），并加上灯条和光晕。门框两侧与分隔线相接处向外张开（Chrome 式）：tab 外侧各放一个边长为「半径 + 线宽」的方块，里面画一段等宽描边的四分之一圆环，圆心在 tab 外侧、远离内容的一角，分隔线的内沿沿弧线上弯，接到门柱外沿；分隔线和门柱都在切点截断。半径为标题字体格高的 0.3 倍，按线宽描边，不画任何背景色块，所以压在相邻 tab 的底角上也不会留下缺口。方块放不进标签栏的一侧（贴窗口边的 tab）退回直角。早先两版失败的做法：把 tab 自身底角切圆（方向反了）；用强调色方块叠一个标签栏背景色的四分之一圆挖空（圆心放错，只剩发丝，还在 tab 缝隙留下深色缺口）。`tab_bar_at_bottom = true` 时上下镜像。
 
