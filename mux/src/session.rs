@@ -269,9 +269,39 @@ mod tests {
         assert!(agent_foreground_active(agy.as_ref(), Some("agy")));
         assert!(agent_foreground_active(agy.as_ref(), Some("/home/u/.local/bin/agy")));
         assert!(agent_foreground_active(agy.as_ref(), Some("C:\\Tools\\agy.exe")));
+        assert!(agent_foreground_active(
+            agy.as_ref(),
+            Some("/home/u/.local/bin/agy (deleted)")
+        ));
+        assert!(agent_foreground_active(
+            agy.as_ref(),
+            Some("/home/u/.local/bin/agy.1796457729107136575.old (deleted)")
+        ));
+        assert!(agent_foreground_active(
+            agy.as_ref(),
+            Some("agy.1796457729107136575.old")
+        ));
+        assert!(agent_foreground_active(
+            agy.as_ref(),
+            Some("C:\\Users\\u\\.local\\bin\\agy.exe.1796457729107136575.old")
+        ));
+        assert!(agent_foreground_active(
+            agy.as_ref(),
+            Some("agy.1796457729107136575.old.exe")
+        ));
+        assert!(agent_foreground_active(agy.as_ref(), Some("agy.old")));
+        assert!(agent_foreground_active(agy.as_ref(), Some("agy.exe.old-20261205")));
+        assert!(agent_foreground_active(
+            agy.as_ref(),
+            Some("/home/u/.local/bin/.agy.old.1a2b3c.tmp (deleted)")
+        ));
         assert!(agent_foreground_active(agy.as_ref(), None));
         assert!(!agent_foreground_active(agy.as_ref(), Some("zsh")));
         assert!(!agent_foreground_active(agy.as_ref(), Some("/bin/zsh")));
+        assert!(!agent_foreground_active(agy.as_ref(), Some("agy-notify")));
+        assert!(!agent_foreground_active(agy.as_ref(), Some("agy.md")));
+        assert!(!agent_foreground_active(agy.as_ref(), Some(".agy")));
+        assert!(!agent_foreground_active(agy.as_ref(), Some("agy.oldstuff")));
 
         let claude = Some("claude".to_string());
         // Claude clears its vars from SessionEnd; the process check is agy-only.
@@ -757,9 +787,58 @@ fn truthy(value: Option<&String>) -> bool {
 /// and `agent.restore_argv` after the conversation ends. The pane's foreground
 /// process is the exit signal: once agy is gone the pane is a plain shell (or
 /// dead, which the caller already handles).
+///
+/// Self-update renames the running executable to `<exe>.<unix_nano>.old` (and
+/// unlinks it on Unix, so Linux `/proc/<pid>/exe` reports `agy.<ts>.old (deleted)`
+/// and Windows reports `agy.exe.<ts>.old`). Match those renamed executables as
+/// well so live sessions are not treated as exited during save/shutdown.
+fn strip_self_update_old_suffix(name: &str) -> Option<&str> {
+    let mut end = name.len();
+    while let Some(pos) = name[..end].rfind(".old") {
+        let tail = &name[pos + 4..];
+        let valid_tail = tail.is_empty()
+            || (matches!(tail.as_bytes()[0], b'-' | b'.' | b'_')
+                && tail
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')));
+        if valid_tail {
+            let prefix = &name[..pos];
+            if let Some(dot) = prefix.rfind('.') {
+                let token = &prefix[dot + 1..];
+                if !token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Some(&prefix[..dot]);
+                }
+            }
+            return Some(prefix);
+        }
+        if pos == 0 {
+            break;
+        }
+        end = pos;
+    }
+    None
+}
+
 fn is_agy_executable(name: &str) -> bool {
     let base = name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(name);
-    base.eq_ignore_ascii_case("agy") || base.eq_ignore_ascii_case("agy.exe")
+    let mut normalized = base.to_ascii_lowercase();
+    if let Some(prefix) = normalized.strip_suffix("(deleted)") {
+        let trimmed = prefix.trim_end();
+        if trimmed.len() < prefix.len() {
+            normalized = trimmed.to_string();
+        }
+    }
+    if let Some(prefix) = normalized.strip_suffix(".exe") {
+        normalized = prefix.to_string();
+    }
+    if let Some(before_old) = strip_self_update_old_suffix(&normalized) {
+        let mut stem = before_old.strip_prefix('.').unwrap_or(before_old);
+        if let Some(no_exe) = stem.strip_suffix(".exe") {
+            stem = no_exe;
+        }
+        return stem == "agy";
+    }
+    normalized == "agy"
 }
 
 /// Unknown foreground information keeps the old behaviour (target the pane),
