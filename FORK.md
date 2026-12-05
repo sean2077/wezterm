@@ -122,7 +122,7 @@ Agent 集成通过通用 user vars 完成：`agent.name`（如 `agy`）、`agent
 
 `agent.resume_args` 已废弃：restore 忽略并记日志（同时存在 `agent.restore_argv` 时降为 debug，只有它单独存在时才 warning，因为那时会话无法恢复）。`--legacy-claude-pending` 一次性适配器已删除；旧 hook 记录的会话由 `session-tabs.sh republish` 在重启前转换成 `agent.restore_argv`（republish 只写这一个变量：旧 hook 已经写过 name/session_id/shutdown，给崩溃后的普通 shell 补 shutdown 会让 close-agent-sessions 空等超时）。
 
-`close-agent-sessions` 批量发送 Esc → Ctrl+C → `/exit\r`。发送每一阶段前重新确认 pane、原会话和 `agent.shutdown`，会话退出后停止发送。Claude Code 以 SessionEnd 清除 user vars 作为退出信号；agy 没有 SessionEnd，改以前台进程名是否仍为 `agy`/`agy.exe` 判断，退出后立即结束等待。`--timeout-seconds` 接受 1 到 3600。`--force` 允许调用方在超时时继续，关闭动作由调用方负责。
+`close-agent-sessions` 批量发送 Esc → Ctrl+C → `/exit\r`。发送每一阶段前重新确认 pane、原会话和 `agent.shutdown`，会话退出后停止发送。Claude Code 以 SessionEnd 清除 user vars 作为退出信号；agy 没有 SessionEnd，改以前台进程名是否仍为 `agy`/`agy.exe`（含自更新改名并解链后的 `agy.<ts>.old (deleted)`、`agy.exe.<ts>.old` 等 `.old` 变体）判断，退出后立即结束等待。`--timeout-seconds` 接受 1 到 3600。`--force` 允许调用方在超时时继续，关闭动作由调用方负责。
 
 `CODEC_VERSION` 为 49。新 CLI 能使用旧协议连接 codec 48 的运行实例来保存、追加恢复及优雅关闭。安全替换要求服务端支持 codec 49。保存结果报告 `panes` 和 `skipped`，恢复结果报告 `failed`、`failed_panes` 和 `replaced`，部分恢复返回非零。`wezterm cli list` 的 `window_index` 按 `WindowId` 排序，`tab_index` 对应标签栏顺序。
 
