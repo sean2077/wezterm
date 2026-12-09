@@ -3,12 +3,14 @@ use crate::customglyph::*;
 use crate::quad::QuadTrait;
 use crate::tabbar::{fancy_tab_metrics, parse_status_text, FancyTabMetrics, TabBarItem, TabEntry};
 use crate::termwindow::box_model::*;
+use crate::termwindow::mouseevent::{tab_drag_visual_min, TabSlot};
 use crate::termwindow::render::corners::*;
 
 use crate::termwindow::render::window_buttons::window_button_element;
 use crate::termwindow::{RenderState, UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
 use config::{Dimension, DimensionContext, TabBarColors};
+use mux::Mux;
 use std::rc::Rc;
 use wezterm_font::{ClearShapeCache, LoadedFont};
 use wezterm_term::color::{ColorAttribute, ColorPalette};
@@ -72,6 +74,12 @@ const BOTTOM_RIGHT_ARC: &[Poly] = &[Poly {
 const GLOW_ALPHA: [f32; 3] = [0.5, 0.26, 0.12];
 /// Above the tab bar (zindex 10 + children), below modal overlays (100).
 const DECORATION_ZINDEX: i8 = 20;
+/// Z-index boost applied to the tab element being dragged so it glides over
+/// sibling tabs (11..=12) and sibling decorations (20) while staying below
+/// modal overlays (100).
+const DRAGGED_TAB_ZINDEX_OFFSET: i8 = 11;
+/// Above the dragged tab (zindex 22..=23), below modal overlays (100).
+const DRAGGED_DECORATION_ZINDEX: i8 = 25;
 /// Corner radius of every tab, as a fraction of the title font's cell
 /// height (same radius on both axes, so the corners are circular).
 const TAB_CORNER_RADIUS_CELLS: f32 = 0.40;
@@ -168,6 +176,7 @@ impl CornerSizes {
 struct TabGeom {
     active: bool,
     waiting: bool,
+    dragged: bool,
     /// The tab's border rect.
     rect: RectF,
     corners: CornerSizes,
@@ -374,16 +383,27 @@ fn push_outline(
 /// Lay out the tab bar decorations in paint order: waiting glow, separator,
 /// active door and waiting rings, indicator bars.
 ///
+/// Decorations belonging to a tab currently being dragged are returned in the
+/// second vector so they can be painted on `DRAGGED_DECORATION_ZINDEX` above
+/// the elevated tab element, while sibling decorations stay on
+/// `DECORATION_ZINDEX` underneath it.
+///
 /// The "far" edge of a tab faces away from the terminal content (the top
 /// edge for a top tab bar); the separator runs along the bar's near edge.
-fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<Deco> {
-    let mut out = vec![];
+fn tab_bar_decorations_layered(
+    bar: RectF,
+    tabs: &[TabGeom],
+    style: &DecoStyle,
+) -> (Vec<Deco>, Vec<Deco>) {
+    let mut base = vec![];
+    let mut dragged = vec![];
     let at_bottom = style.at_bottom;
     let line = style.line;
 
     // Glow: concentric rings outside the far edge and both sides, open on
     // the near edge. Only as many rings as fit between the tab and the bar.
     for tab in tabs.iter().filter(|t| t.waiting) {
+        let out = if tab.dragged { &mut dragged } else { &mut base };
         let r = tab.rect;
         let room = if at_bottom {
             bar.max_y() - r.max_y()
@@ -415,7 +435,7 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
                 match deco {
                     Deco::Rect { rect, color } => {
                         if let Some(rect) = rect.intersection(&bar) {
-                            push_rect(&mut out, rect, color);
+                            push_rect(out, rect, color);
                         }
                     }
                     arc => out.push(arc),
@@ -448,15 +468,16 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
                 // The separator stops where a flare takes over, or at the
                 // door's posts for a square join.
                 push_rect(
-                    &mut out,
+                    &mut base,
                     euclid::rect(bar.min_x(), y, left.separator_x - bar.min_x(), line),
                     edge,
                 );
                 push_rect(
-                    &mut out,
+                    &mut base,
                     euclid::rect(right.separator_x, y, bar.max_x() - right.separator_x, line),
                     edge,
                 );
+                let foot_out = if a.dragged { &mut dragged } else { &mut base };
                 // If the tab does not reach the foot, extend the door posts
                 // to it.
                 for (x, foot) in [(r.min_x(), left), (r.max_x() - line, right)] {
@@ -465,12 +486,12 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
                     } else {
                         (r.max_y(), foot.post_end)
                     };
-                    push_rect(&mut out, euclid::rect(x, from, line, to - from), door);
+                    push_rect(foot_out, euclid::rect(x, from, line, to - from), door);
                 }
                 // Flares: the separator bends up into each post along a
                 // quarter ring centered outside the tab.
                 for (corner, rect) in left.flare.into_iter().chain(right.flare) {
-                    out.push(Deco::Arc {
+                    foot_out.push(Deco::Arc {
                         corner,
                         rect,
                         line_width: line,
@@ -480,7 +501,7 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
                 }
             }
             None => push_rect(
-                &mut out,
+                &mut base,
                 euclid::rect(bar.min_x(), y, bar.width(), line),
                 edge,
             ),
@@ -488,6 +509,7 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
     }
 
     for tab in tabs {
+        let out = if tab.dragged { &mut dragged } else { &mut base };
         match (tab.active, style.active_edge) {
             (true, Some(edge)) => {
                 let color = if tab.waiting {
@@ -497,7 +519,7 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
                 };
                 let [left, right] = door_feet(bar, tab.rect, style);
                 push_outline(
-                    &mut out,
+                    out,
                     tab.rect,
                     tab.corners,
                     style.edge_line,
@@ -512,7 +534,7 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
                 );
             }
             _ if tab.waiting => push_outline(
-                &mut out,
+                out,
                 tab.rect,
                 tab.corners,
                 line,
@@ -527,6 +549,7 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
     }
 
     for tab in tabs.iter().filter(|t| t.waiting) {
+        let out = if tab.dragged { &mut dragged } else { &mut base };
         let r = tab.rect;
         let c = tab.corners;
         let lamp = if at_bottom {
@@ -544,14 +567,22 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
                 style.lamp,
             )
         };
-        push_rect(&mut out, lamp, style.glow);
+        push_rect(out, lamp, style.glow);
     }
 
-    out
+    (base, dragged)
+}
+
+#[cfg(test)]
+fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<Deco> {
+    let (mut base, dragged) = tab_bar_decorations_layered(bar, tabs, style);
+    base.extend(dragged);
+    base
 }
 
 fn collect_tab_geoms(
     element: &ComputedElement,
+    dragged_idx: Option<usize>,
     info: &dyn Fn(usize) -> (bool, Option<LinearRgba>),
     fill: &dyn Fn(&ComputedElement) -> Option<LinearRgba>,
     out: &mut Vec<TabGeom>,
@@ -563,6 +594,7 @@ fn collect_tab_geoms(
         out.push(TabGeom {
             active: *active,
             waiting,
+            dragged: dragged_idx == Some(*tab_idx),
             rect: element.border_rect,
             corners: CornerSizes::from_pixel(element.border_corners.as_ref()),
             fill: fill(element),
@@ -572,9 +604,51 @@ fn collect_tab_geoms(
     }
     if let ComputedElementContent::Children(kids) = &element.content {
         for kid in kids {
-            collect_tab_geoms(kid, info, fill, out);
+            collect_tab_geoms(kid, dragged_idx, info, fill, out);
         }
     }
+}
+
+pub(crate) fn collect_fancy_tab_slots(element: &ComputedElement) -> Vec<TabSlot> {
+    fn walk(element: &ComputedElement, out: &mut Vec<TabSlot>) {
+        if let Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })) = &element.item_type {
+            out.push(TabSlot {
+                tab_idx: *tab_idx,
+                min_x: element.border_rect.min_x(),
+                max_x: element.border_rect.max_x(),
+            });
+            return;
+        }
+        if let ComputedElementContent::Children(kids) = &element.content {
+            for kid in kids {
+                walk(kid, out);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(element, &mut out);
+    out
+}
+
+fn apply_tab_drag_to_element(element: &mut ComputedElement, dragged_idx: usize, dx: f32) -> bool {
+    if let Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })) = &element.item_type {
+        if *tab_idx == dragged_idx {
+            if dx != 0. {
+                element.translate(euclid::vec2(dx, 0.));
+            }
+            element.offset_zindex(DRAGGED_TAB_ZINDEX_OFFSET);
+            return true;
+        }
+        return false;
+    }
+    if let ComputedElementContent::Children(kids) = &mut element.content {
+        for kid in kids {
+            if apply_tab_drag_to_element(kid, dragged_idx, dx) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl DecoCorner {
@@ -1268,6 +1342,22 @@ impl crate::TermWindow {
         Ok(computed)
     }
 
+    fn fancy_tab_drag_visual(&self, computed: &ComputedElement) -> Option<(usize, f32)> {
+        let drag = self.tab_drag.as_ref().filter(|d| d.active)?;
+        let cur_idx = {
+            let mux = Mux::get();
+            let idx = mux
+                .get_window(self.mux_window_id)?
+                .get_tab_idx_for_id(drag.tab_id)?;
+            idx
+        };
+        let slots = collect_fancy_tab_slots(computed);
+        let cur_pos = slots.iter().position(|slot| slot.tab_idx == cur_idx)?;
+        let visual_min = tab_drag_visual_min(&slots, cur_pos, drag.current_x, drag.grab_offset_x)?;
+        let dx = (visual_min - slots[cur_pos].min_x).round();
+        Some((cur_idx, dx))
+    }
+
     pub fn paint_fancy_tab_bar(&self) -> anyhow::Result<Vec<UIItem>> {
         let computed = self.fancy_tab_bar.as_ref().ok_or_else(|| {
             anyhow::anyhow!("paint_fancy_tab_bar called but fancy_tab_bar is None")
@@ -1275,8 +1365,15 @@ impl crate::TermWindow {
         let ui_items = computed.ui_items_with_hover(|element| self.is_element_hovered(element));
 
         let gl_state = self.render_state.as_ref().unwrap();
-        self.render_element(&computed, gl_state, None)?;
-        self.paint_tab_bar_decorations(computed, gl_state)?;
+        if let Some((dragged_idx, dx)) = self.fancy_tab_drag_visual(computed) {
+            let mut staged = computed.clone();
+            apply_tab_drag_to_element(&mut staged, dragged_idx, dx);
+            self.render_element(&staged, gl_state, None)?;
+            self.paint_tab_bar_decorations(&staged, gl_state, Some(dragged_idx))?;
+        } else {
+            self.render_element(&computed, gl_state, None)?;
+            self.paint_tab_bar_decorations(computed, gl_state, None)?;
+        }
 
         Ok(ui_items)
     }
@@ -1288,6 +1385,7 @@ impl crate::TermWindow {
         &self,
         computed: &ComputedElement,
         gl_state: &RenderState,
+        dragged_idx: Option<usize>,
     ) -> anyhow::Result<()> {
         let colors = self
             .config
@@ -1317,6 +1415,7 @@ impl crate::TermWindow {
         let mut tabs = vec![];
         collect_tab_geoms(
             computed,
+            dragged_idx,
             &|idx| tab_metadata.get(idx).copied().unwrap_or_default(),
             &|e| self.tab_fill(e),
             &mut tabs,
@@ -1349,11 +1448,23 @@ impl crate::TermWindow {
             at_bottom: self.config.tab_bar_at_bottom,
         };
 
-        let decos = tab_bar_decorations(computed.bounds, &tabs, &style);
+        let (base_decos, dragged_decos) =
+            tab_bar_decorations_layered(computed.bounds, &tabs, &style);
+        self.paint_deco_list(gl_state, DECORATION_ZINDEX, base_decos)?;
+        self.paint_deco_list(gl_state, DRAGGED_DECORATION_ZINDEX, dragged_decos)?;
+        Ok(())
+    }
+
+    fn paint_deco_list(
+        &self,
+        gl_state: &RenderState,
+        zindex: i8,
+        decos: Vec<Deco>,
+    ) -> anyhow::Result<()> {
         if decos.is_empty() {
             return Ok(());
         }
-        let layer = gl_state.layer_for_zindex(DECORATION_ZINDEX)?;
+        let layer = gl_state.layer_for_zindex(zindex)?;
         let mut layers = layer.quad_allocator();
         for deco in decos {
             match deco {
@@ -1530,6 +1641,7 @@ mod decoration_tests {
         TabGeom {
             active,
             waiting,
+            dragged: false,
             rect: euclid::rect(x, 4., 100., 26.),
             corners: CornerSizes {
                 top_left: (5., 10.),
@@ -1680,6 +1792,7 @@ mod decoration_tests {
         let tabs = [TabGeom {
             active: true,
             waiting: false,
+            dragged: false,
             rect: euclid::rect(10., 0., 100., 26.),
             corners: CornerSizes {
                 bottom_left: (5., 10.),
@@ -1858,6 +1971,7 @@ mod decoration_tests {
         let tabs = [TabGeom {
             active: true,
             waiting: false,
+            dragged: false,
             rect: euclid::rect(10., 0., 100., 26.),
             corners: CornerSizes {
                 bottom_left: (5., 10.),
@@ -1929,5 +2043,157 @@ mod decoration_tests {
                 other => panic!("{:?}: unexpected glyph {:?}", corner, other),
             }
         }
+    }
+
+    #[test]
+    fn dragged_active_tab_separates_door_above_sibling_waiting_ring() {
+        let mut active = tab(135., true, false);
+        active.dragged = true;
+        let sibling_waiting = tab(110., false, true);
+        let (base, dragged) =
+            tab_bar_decorations_layered(bar(), &[sibling_waiting, active], &flare_style(false));
+
+        // Separator and sibling's waiting ring/glow/lamp remain on the base layer.
+        assert!(rects(&base, BLUE).contains(&euclid::rect(0., 27., 129., 3.)));
+        assert!(rects(&base, BLUE).contains(&euclid::rect(241., 27., 159., 3.)));
+        assert!(!rects(&base, ORANGE).is_empty());
+        assert!(!rects(&base, GLOW).is_empty());
+        assert!(arc_rects(&base, BLUE).is_empty());
+
+        // Dragged active tab's door outline and flares move to the elevated drag layer.
+        assert_eq!(arc_rects(&dragged, BLUE).len(), 2);
+        assert_eq!(
+            arcs(&dragged, BLUE),
+            vec![
+                DecoCorner::BottomRight,
+                DecoCorner::BottomLeft,
+                DecoCorner::TopLeft,
+                DecoCorner::TopRight,
+            ]
+        );
+        assert!(rects(&dragged, BLUE).contains(&euclid::rect(140., 4., 90., 3.)));
+        assert!(rects(&dragged, ORANGE).is_empty());
+    }
+
+    #[test]
+    fn dragged_waiting_active_tab_elevates_its_glow_door_and_lamp() {
+        let mut active_waiting = tab(110., true, true);
+        active_waiting.dragged = true;
+        let (base, dragged) =
+            tab_bar_decorations_layered(bar(), &[active_waiting], &flare_style(false));
+
+        // Only the waiting-colored separator stays on the base layer.
+        assert_eq!(
+            rects(&base, ORANGE),
+            vec![
+                euclid::rect(0., 27., 104., 3.),
+                euclid::rect(216., 27., 184., 3.),
+            ]
+        );
+        assert!(rects(&base, GLOW).is_empty());
+
+        // Glow, door, flares, and indicator bar are all on the elevated drag layer.
+        assert_eq!(arc_rects(&dragged, ORANGE).len(), 2);
+        assert!(rects(&dragged, ORANGE).contains(&euclid::rect(115., 4., 90., 3.)));
+        assert!(rects(&dragged, GLOW).contains(&euclid::rect(115., 4., 90., 3.)));
+    }
+
+    #[test]
+    fn apply_tab_drag_translates_and_lifts_only_dragged_tab() {
+        fn box_el(
+            item_type: Option<UIItemType>,
+            zindex: i8,
+            rect: RectF,
+            content: ComputedElementContent,
+        ) -> ComputedElement {
+            ComputedElement {
+                item_type,
+                zindex,
+                bounds: rect,
+                border_rect: rect,
+                border: PixelDimension::default(),
+                border_corners: None,
+                colors: ElementColors::default(),
+                hover_colors: None,
+                hover_overlay: None,
+                reveal_on_parent_hover: false,
+                padding: rect,
+                content_rect: rect,
+                baseline: 0.,
+                content,
+            }
+        }
+
+        let tab0 = box_el(
+            Some(UIItemType::TabBar(TabBarItem::Tab {
+                tab_idx: 0,
+                active: false,
+            })),
+            11,
+            euclid::rect(10., 0., 100., 30.),
+            ComputedElementContent::Children(vec![box_el(
+                Some(UIItemType::CloseTab(0)),
+                12,
+                euclid::rect(90., 5., 15., 15.),
+                ComputedElementContent::Text(vec![]),
+            )]),
+        );
+        let tab1 = box_el(
+            Some(UIItemType::TabBar(TabBarItem::Tab {
+                tab_idx: 1,
+                active: true,
+            })),
+            11,
+            euclid::rect(110., 0., 100., 30.),
+            ComputedElementContent::Children(vec![box_el(
+                Some(UIItemType::CloseTab(1)),
+                12,
+                euclid::rect(190., 5., 15., 15.),
+                ComputedElementContent::Text(vec![]),
+            )]),
+        );
+        let mut root = box_el(
+            Some(UIItemType::TabBar(TabBarItem::None)),
+            10,
+            euclid::rect(0., 0., 400., 30.),
+            ComputedElementContent::Children(vec![tab0, tab1]),
+        );
+
+        assert_eq!(
+            collect_fancy_tab_slots(&root),
+            vec![
+                TabSlot {
+                    tab_idx: 0,
+                    min_x: 10.,
+                    max_x: 110.,
+                },
+                TabSlot {
+                    tab_idx: 1,
+                    min_x: 110.,
+                    max_x: 210.,
+                },
+            ]
+        );
+
+        assert!(apply_tab_drag_to_element(&mut root, 1, 25.));
+        let ComputedElementContent::Children(kids) = &root.content else {
+            panic!("expected children");
+        };
+
+        // Tab 0 and its close button are untouched.
+        assert_eq!(kids[0].border_rect, euclid::rect(10., 0., 100., 30.));
+        assert_eq!(kids[0].zindex, 11);
+
+        // Tab 1 and its close button shifted by +25px and lifted above DECORATION_ZINDEX.
+        assert_eq!(kids[1].border_rect, euclid::rect(135., 0., 100., 30.));
+        assert_eq!(kids[1].zindex, 11 + DRAGGED_TAB_ZINDEX_OFFSET);
+        assert!(kids[1].zindex > DECORATION_ZINDEX);
+        assert!(kids[1].zindex < DRAGGED_DECORATION_ZINDEX);
+        let ComputedElementContent::Children(tab1_kids) = &kids[1].content else {
+            panic!("expected tab1 children");
+        };
+        assert_eq!(tab1_kids[0].border_rect, euclid::rect(215., 5., 15., 15.));
+        assert_eq!(tab1_kids[0].zindex, 12 + DRAGGED_TAB_ZINDEX_OFFSET);
+        assert!(tab1_kids[0].zindex < DRAGGED_DECORATION_ZINDEX);
     }
 }

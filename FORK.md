@@ -39,6 +39,7 @@
 | gui: keep the last glyph when paint rounding overshoots the text box | 自用（可提交上游） | — | 上游修正 box model 测量/绘制的 f32 累加不一致后可删 |
 | gui: hide the scrollbar on the alternate screen | 自用 | — | 上游在 alt screen 自动隐藏滚动条后可删 |
 | gui: activate the source pane from desktop notifications on Linux | 自用 | — | 上游点击 OSC 9 / OSC 777 通知可返回源 pane 并激活 Wayland 窗口后可删 |
+| gui: drag tabs horizontally to reorder within a window | 自用 | — | 上游实现标签栏拖拽排序（[#549](https://github.com/wezterm/wezterm/issues/549)）后可删 |
 
 box model 末字丢失：`compute_element` 只保留放得下的字形，内容框宽度 = 这些字形 advance 从 0 累加的和；`render_element` 再从内容框（平移后的）原点逐个累加同一组 advance，并用严格的 `pos_x + advance > max_x` 截断。两次 f32 累加顺序不同，advance 不是 1/64 整数倍时（彩色 emoji 被缩放进格子，例如 LXGW 缺 `✳` 时回退到 Noto Color Emoji），最后一个字形会超出 1 ulp，被整个丢掉。表现为标签栏标题末字（如 `✳ 服务状态` 显示成 `✳ 服务状`）偶发消失，没有省略号，并随 tab 的 x 坐标变化时有时无。绘制阶段只会拿到测量阶段已接受的格子，所以这条比较只用于防漂移；补丁改为允许 0.5px 余量（`paint_overflows`，单测 `paint_overflow_tests` 用 144 DPI 下 `✳ 服务状态` 量级的 advance 复现了旧比较丢字）。
 
@@ -83,6 +84,8 @@ uniform 模式下 tab 的 hover 判定也改用像素：按同样的份额累计
 `config.integrated_title_button_style = "MacOsNative"` 原本只在 macOS 生效（按钮由系统绘制），现在任何平台都接受该值：macOS 仍由系统绘制，其他平台由 fork 自绘三个圆点（关=红 `#ff5f57`、最小化=黄 `#febc2e`、最大化=绿 `#28c840`），顺序按 `integrated_title_buttons`，位置按 `integrated_title_button_alignment`（默认右侧），悬停时同色相略提亮，并在圆点中央画出 macOS 式的深色符号（最小化 −、最大化 +、关闭 ×，墨色取各自色相的暗色），只看颜色认不出功能时可以悬停确认。符号通过 box model 新增的 `hover_overlay` 绘制：Poly 元素悬停时在同一位置叠画第二个 glyph。圆点直径约为标题字体格高的 0.7 倍（本机约 19px，接近 macOS 的 12pt 圆点），间距为直径的 0.4 倍，三个合计约 95px，仍明显窄于 Windows 字形按钮（每个约 46px，合计约 140px），右侧状态栏因此多出约 45px。fancy 标签栏按实际像素宽度为它们预留空间（`reserved_side_width`），均分 tab 不会压到按钮下面。`window_buttons_at_left` 的「macOS 按钮总在左边」逻辑、以及标签栏最左侧为原生按钮预留的 4 格边距，都只对真正的 macOS 生效；否则 tab 会被无谓地往右推。
 
 `tab_bar_close_button_on_hover = true` 时，非活动 tab 在悬停时显示关闭按钮，活动 tab 常显。绘制和命中区域都裁剪在标签之内，空间不足时一起隐藏。
+
+标签栏窗口内拖拽排序：左键按住 tab 水平拖动超过阈值（5 逻辑像素，按 DPI 缩放）后进入拖拽，按 `TabId` 追踪被拖标签并把光标切为 `Grabbing`；拖出窗口边缘时只要左键仍按住就保持拖拽（便于 `tab_bar_at_bottom = true` 时向下微偏不断开），释放左键落位，按 `Esc` 取消并恢复到原始槽位，窗口失焦或失去左键状态时自动清理。拖拽期间屏蔽关闭按钮、相邻 tab / 窗口按钮的 hover 高亮、中右键误触与滚轮切 tab。换位判定在右移时比较被拖标签右沿与右侧邻居的中点、左移时比较左沿与左侧邻居的中点，无论等宽还是非等宽标签两侧共享同一边界，避免换位后抖动，并支持快速甩动一次跨越多个槽位。fancy 标签栏下被拖标签在渲染时横向平移（限制在标签区间内，不压过状态栏、`+` 或窗口按钮）并抬升到 zindex 22–23（越过相邻 tab 和 `DECORATION_ZINDEX = 20` 的等待环），`tab_bar_decorations_layered` 把被拖标签自身的活动门框、外张弧、等待光晕与灯条放到 `DRAGGED_DECORATION_ZINDEX = 25`，分隔线留在 20 层随视觉位置无缝断开；retro 标签栏同步支持实时换位。纯 GUI 层改动，不涉及 mux/codec，不需要升 `CODEC_VERSION`。单测位于 `mouseevent.rs` 的 `tab_drag_tests` 与 `fancy_tab_bar.rs` 的 `decoration_tests`。
 
 `wezterm cli list` 增加 `tab_index`、`window_index`、`is_active_tab`（表格末尾的 `ACTIVE` 列）；新增 `wezterm cli activate-window --window-id <WINID>`，通过 `SetFocusedPane` 切到该窗口的活动 tab 并前台化。`ListPanesResponse` 增加了 `active_tab_ids` 字段，因此 `CODEC_VERSION` 升到 47；升级后需要重启所有 GUI 进程，避免新旧 codec 混用。
 

@@ -597,6 +597,14 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
+        if self.is_tab_drag_active()
+            && window_key.key_is_down
+            && matches!(window_key.key, KeyCode::Char('\u{1b}'))
+        {
+            self.cancel_tab_drag(context);
+            return;
+        }
+
         let pane = match self.get_active_pane_or_overlay() {
             Some(pane) => pane,
             None => return,

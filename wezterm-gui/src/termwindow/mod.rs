@@ -184,6 +184,22 @@ impl UIItem {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct TabDragState {
+    /// Stable mux TabId of the tab being dragged.
+    pub tab_id: TabId,
+    /// Tab index when the drag began, restored if Escape cancels the drag.
+    pub origin_idx: usize,
+    /// Pointer X coordinate (window pixels) where the left button went down.
+    pub press_x: f32,
+    /// Latest pointer X coordinate (window pixels).
+    pub current_x: f32,
+    /// Offset from the grabbed tab's left edge to `press_x`.
+    pub grab_offset_x: f32,
+    /// True once horizontal movement crossed the drag threshold.
+    pub active: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct SemanticZoneCache {
     seqno: SequenceNo,
@@ -457,6 +473,7 @@ pub struct TermWindow {
 
     ui_items: Vec<UIItem>,
     dragging: Option<(UIItem, MouseEvent)>,
+    tab_drag: Option<TabDragState>,
 
     modal: RefCell<Option<Rc<dyn Modal>>>,
 
@@ -550,6 +567,9 @@ impl TermWindow {
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
             self.is_click_to_focus_window = false;
+            self.window_drag_position = None;
+            self.dragging = None;
+            self.tab_drag = None;
 
             for state in self.pane_state.borrow_mut().values_mut() {
                 state.mouse_terminal_coords.take();
@@ -803,6 +823,7 @@ impl TermWindow {
             semantic_zones: HashMap::new(),
             ui_items: vec![],
             dragging: None,
+            tab_drag: None,
             last_ui_item: None,
             is_click_to_focus_window: false,
             key_table_state: KeyTableState::default(),
@@ -2094,13 +2115,17 @@ impl TermWindow {
         } else {
             border.top.get() as f32
         };
-        let hover_x = self.current_mouse_event.as_ref().and_then(|event| {
-            let y = event.coords.y as f32;
-            (y >= tab_bar_y
-                && y < tab_bar_y + tab_bar_height
-                && matches!(self.current_mouse_capture, None | Some(MouseCapture::UI)))
-            .then_some(event.coords.x)
-        });
+        let hover_x = if self.is_tab_drag_active() {
+            None
+        } else {
+            self.current_mouse_event.as_ref().and_then(|event| {
+                let y = event.coords.y as f32;
+                (y >= tab_bar_y
+                    && y < tab_bar_y + tab_bar_height
+                    && matches!(self.current_mouse_capture, None | Some(MouseCapture::UI)))
+                .then_some(event.coords.x)
+            })
+        };
         let client_width = (self.dimensions.pixel_width as f32
             - (border.left + border.right).get() as f32)
             .max(0.);
@@ -2422,7 +2447,11 @@ impl TermWindow {
         }
     }
 
-    fn move_tab(&mut self, tab_idx: usize) -> anyhow::Result<()> {
+    pub(crate) fn is_tab_drag_active(&self) -> bool {
+        self.tab_drag.as_ref().is_some_and(|drag| drag.active)
+    }
+
+    fn move_tab_to_idx(&mut self, from_idx: usize, to_idx: usize) -> anyhow::Result<()> {
         let mux = Mux::get();
         let mut window = mux
             .get_window_mut(self.mux_window_id)
@@ -2430,20 +2459,45 @@ impl TermWindow {
 
         let max = window.count_tabs();
         ensure!(max > 0, "no more tabs");
+        ensure!(
+            from_idx < max && to_idx < max,
+            "cannot move a tab out of range"
+        );
 
-        let active_tab_idx = window.get_active_tab_idx();
+        if from_idx == to_idx {
+            return Ok(());
+        }
 
-        ensure!(tab_idx < max, "cannot move a tab out of range");
-
-        let tab = window.remove_tab_idx(active_tab_idx);
-        window.insert_tab_at_idx(tab_idx, &tab);
-        window.set_active_tab_idx_without_saving(tab_idx);
+        let active_tab_id = window.get_active_tab().map(|t| t.tab_id());
+        let tab = window.remove_tab_idx(from_idx);
+        window.insert_tab_at_idx(to_idx, &tab);
+        if let Some(active_id) = active_tab_id {
+            if let Some(new_active_idx) = window.get_tab_idx_for_id(active_id) {
+                window.set_active_tab_idx_without_saving(new_active_idx);
+            }
+        }
 
         drop(window);
         self.update_title();
         self.update_scrollbar();
 
         Ok(())
+    }
+
+    fn move_tab(&mut self, tab_idx: usize) -> anyhow::Result<()> {
+        let mux = Mux::get();
+        let window = mux
+            .get_window(self.mux_window_id)
+            .ok_or_else(|| anyhow!("no such window"))?;
+
+        let max = window.count_tabs();
+        ensure!(max > 0, "no more tabs");
+
+        let active_tab_idx = window.get_active_tab_idx();
+        ensure!(tab_idx < max, "cannot move a tab out of range");
+        drop(window);
+
+        self.move_tab_to_idx(active_tab_idx, tab_idx)
     }
 
     fn show_input_selector(&mut self, args: &config::keyassignment::InputSelector) {
