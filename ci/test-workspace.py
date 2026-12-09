@@ -4,6 +4,8 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,8 +25,11 @@ def await_result(probe, description):
     raise AssertionError(f"timed out waiting for {description}")
 
 
-def pane(argv=IDLE):
-    return {"cwd": None, "argv": argv, "title": "pane"}
+def pane(argv=IDLE, user_vars=None):
+    data = {"cwd": None, "argv": argv, "title": "pane"}
+    if user_vars:
+        data["user_vars"] = user_vars
+    return data
 
 
 def tab(panes, layout=None):
@@ -232,6 +237,141 @@ time.sleep(10)
         self.assertIn("closed=1 remaining=0", result.stdout)
         await_result(received.exists, "shutdown input capture")
         self.assertEqual(received.read_bytes(), b"\x1b")
+
+    def test_restore_staggers_agent_panes_but_not_plain_panes(self):
+        agent_log = self.root / "agent-starts.log"
+        plain_log = self.root / "plain-starts.log"
+        recorder = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "with Path(sys.argv[1]).open('a', encoding='utf-8') as f:\n"
+            "    f.write(f'{time.monotonic():.6f}\\n')\n"
+            "time.sleep(120)\n"
+        )
+        script = self.root / "record-start.py"
+        script.write_text(recorder, encoding="utf-8")
+
+        agent_cmd = json.dumps([sys.executable, str(script), str(agent_log)])
+        agent_split = split("Horizontal", (39, 24), (40, 24), {"Leaf": 0}, {"Leaf": 1})
+        agent_tabs = [
+            tab([
+                pane(["sh"], user_vars={"agent.restore_argv": agent_cmd}),
+                pane(["sh"], user_vars={"agent.restore_argv": agent_cmd}),
+            ], agent_split),
+            tab([pane(["sh"], user_vars={"agent.restore_argv": agent_cmd})]),
+        ]
+        self.restore([window("stagger-agents", agent_tabs)])
+        await_result(
+            lambda: agent_log.exists() and len(agent_log.read_text(encoding="utf-8").splitlines()) == 3,
+            "three staggered agent startups across split and tab",
+        )
+        agent_times = [float(line) for line in agent_log.read_text(encoding="utf-8").splitlines()]
+        self.assertGreaterEqual(agent_times[1] - agent_times[0], 1.2)
+        self.assertGreaterEqual(agent_times[2] - agent_times[1], 1.2)
+
+        plain_cmd = [sys.executable, str(script), str(plain_log)]
+        plain_tabs = [tab([pane(plain_cmd)]), tab([pane(plain_cmd)])]
+        self.restore([window("plain", plain_tabs)])
+        await_result(
+            lambda: plain_log.exists() and len(plain_log.read_text(encoding="utf-8").splitlines()) == 2,
+            "two plain startups",
+        )
+        plain_times = [float(line) for line in plain_log.read_text(encoding="utf-8").splitlines()]
+        self.assertLess(plain_times[1] - plain_times[0], 1.0)
+
+    def test_restore_reseeds_agy_user_vars_only_while_agy_is_running(self):
+        sh_bin = Path(shutil.which("sh") or "/bin/sh").resolve()
+        fake_agy = self.root / "agy"
+        shutil.copy2(sh_bin, fake_agy)
+        live_ready = self.root / "live-agy-ready"
+        exited_ready = self.root / "exited-agy-ready"
+        claude_ready = self.root / "claude-ready"
+
+        live_agy_argv = [
+            str(fake_agy),
+            "-c",
+            f": > {shlex.quote(str(live_ready))}; read _",
+        ]
+        marker_idle = lambda marker: [
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; import time; Path({str(marker)!r}).touch(); time.sleep(120)",
+        ]
+
+        live_restore = json.dumps(live_agy_argv)
+        exited_restore = json.dumps(marker_idle(exited_ready))
+        claude_restore = json.dumps(marker_idle(claude_ready))
+
+        tabs = [
+            tab([pane(
+                ["sh"],
+                user_vars={
+                    "agent.name": "agy",
+                    "agent.session_id": "conv-live",
+                    "agent.shutdown": "1",
+                    "agent.restore_argv": live_restore,
+                    "agent.title": "RF对时",
+                    "agent.resume_args": '["--old"]',
+                    "agent_state": "running:1796806850",
+                },
+            )]),
+            tab([pane(
+                ["sh"],
+                user_vars={
+                    "agent.name": "agy",
+                    "agent.session_id": "conv-exited",
+                    "agent.shutdown": "1",
+                    "agent.restore_argv": exited_restore,
+                    "agent.title": "StaleTitle",
+                },
+            )]),
+            tab([pane(
+                ["sh"],
+                user_vars={
+                    "agent.name": "claude",
+                    "agent.session_id": "claude-1",
+                    "agent.shutdown": "1",
+                    "agent.restore_argv": claude_restore,
+                    "agent.title": "ClaudeTitle",
+                },
+            )]),
+        ]
+        self.restore([window("agy-vars", tabs)])
+        await_result(
+            lambda: live_ready.exists() and exited_ready.exists() and claude_ready.exists(),
+            "all restored test panes to start",
+        )
+
+        resaved = self.root / "resaved.json"
+        self.cli("save-workspace", "--path", resaved)
+        saved = json.loads(resaved.read_text(encoding="utf-8"))
+        saved_panes = [entry for item in saved["windows"][0]["tabs"] for entry in item["panes"]]
+        self.assertEqual(len(saved_panes), 3)
+
+        live_vars = saved_panes[0]["user_vars"]
+        self.assertEqual(saved_panes[0]["argv"], ["sh"])
+        self.assertEqual(live_vars.get("agent.name"), "agy")
+        self.assertEqual(live_vars.get("agent.session_id"), "conv-live")
+        self.assertEqual(live_vars.get("agent.shutdown"), "1")
+        self.assertEqual(live_vars.get("agent.restore_argv"), live_restore)
+        self.assertEqual(live_vars.get("agent.title"), "RF对时")
+        self.assertNotIn("agent_state", live_vars)
+        self.assertNotIn("agent.resume_args", live_vars)
+
+        # Foreground process is python3 (not agy), so save-workspace strips all agy vars including title.
+        exited_vars = saved_panes[1]["user_vars"]
+        for key in ("agent.name", "agent.session_id", "agent.shutdown", "agent.restore_argv", "agent.title"):
+            self.assertNotIn(key, exited_vars)
+
+        # Claude panes are not re-seeded on restore; their SessionStart hook owns publication.
+        claude_vars = saved_panes[2]["user_vars"]
+        for key in ("agent.name", "agent.session_id", "agent.shutdown", "agent.restore_argv", "agent.title"):
+            self.assertNotIn(key, claude_vars)
+
+        # Graceful shutdown targets only the live restored agy pane, ignoring the
+        # non-agy foreground pane and the un-reseeded claude pane.
+        closed = self.cli("close-agent-sessions", "--timeout-seconds", "4")
+        self.assertIn("closed=1 remaining=0", closed.stdout)
 
 
 if __name__ == "__main__":

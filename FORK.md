@@ -33,6 +33,7 @@
 | mux: generic workspace save/restore and agent user vars | 自用 | — | 上游提供等价的 session persistence/CLI 后可删 |
 | mux: persist per-tab split layouts (session v2) | 自用 | — | 上游提供等价的分屏持久化后可删；与上一行一起删 |
 | mux: restore agent commands from agent.restore_argv | 自用 | — | 与上一行一起删；替代已废弃的 `agent.resume_args` 追加语义，`agent.*` 由宿主保留 |
+| mux: stagger agent restores and re-seed agy user vars | 自用 | — | 与上一行一起删；错峰拉起 `agent.restore_argv` pane，并在恢复 `agy` pane 时回填持久 `agent.*` 元数据 |
 | gui: foreground only explicit window activations | 自用 | — | 上游 `activate-*` 默认遮挡窗口的前台化行为等价后可删 |
 | gui: expose tab budgets, mergeable overrides, CWD links and status coalescing | 自用 | — | 上游提供等价 API 后可删 |
 | gui: accent hyperlinks by URI prefix | 自用 | — | 上游提供常显链接样式或等价配置后可删 |
@@ -120,9 +121,9 @@ CLI 在发送前解析相对路径，包括 Windows 的 `C:session.json` 盘符�
 
 会话文件 v3 保存每个标签的分屏树、前序 pane 列表、当前 pane 和 zoom，并记录原始 domain 与应用 domain 包装前的启动命令。目标尺寸改变时按比例计算分屏并限制在两侧可用格数内。分别报告失败的 tab 和 pane。旧 v1/v2 文件仍可读取，已包装的旧命令按原样启动，避免重复套用 ExecDomain 或 WSL。
 
-Agent 集成通过通用 user vars 完成：`agent.name`（如 `agy`）、`agent.restore_argv`（JSON argv，**整条替换** pane 的启动命令）、`agent.shutdown`（非空表示参与优雅关闭）、`agent.session_id`（诊断用）。mux/CLI 不包含 Claude 专用字段。agy 没有 SessionEnd hook，正常退出后其 `agent.*` 不会被清除：`save-workspace` 遇到 `agent.name=agy` 而 pane 前台进程已不是 agy 时，从快照中丢弃 `agent.name`/`agent.session_id`/`agent.shutdown`/`agent.restore_argv`/`agent.resume_args`，避免把已结束的会话误恢复；前台进程无法读取时保留变量。恢复命令由白名单重建：保留 argv[0] 与 `--settings`/`--effort`/`--model`/`--permission-mode`/`--dangerously-skip-permissions`/`--add-dir`（含 `=` 写法），最后追加 `--resume <id>`；`-c`、`--continue`、`--resume`、`--session-id`、`--fork-session`、位置 prompt 和未知 flag 一律丢弃，避免重复重启时累积 `--resume` 或重放首条 prompt。命令词是裸 `claude` 且未带权限 flag 时不加引号，交给交互式 zsh 的 `claude` alias 补上 `--dangerously-skip-permissions`（yolo 会话因此保持 yolo）；完整路径或已带权限 flag 的 argv 会加引号，避免 alias 再补一次造成重复。
+Agent 集成通过通用 user vars 完成：`agent.name`（如 `agy`）、`agent.restore_argv`（JSON argv，**整条替换** pane 的启动命令）、`agent.shutdown`（非空表示参与优雅关闭）、`agent.session_id`（诊断用）。mux/CLI 不包含 Claude 专用字段。agy 没有 SessionEnd hook，正常退出后其 `agent.*` 不会被清除：`save-workspace` 遇到 `agent.name=agy` 而 pane 前台进程已不是 agy 时，从快照中丢弃 `agent.name`/`agent.session_id`/`agent.shutdown`/`agent.restore_argv`/`agent.resume_args`/`agent.title`，避免把已结束的会话误恢复；前台进程无法读取时保留变量。恢复命令由白名单重建：保留 argv[0] 与 `--settings`/`--effort`/`--model`/`--permission-mode`/`--dangerously-skip-permissions`/`--add-dir`（含 `=` 写法），最后追加 `--resume <id>`；`-c`、`--continue`、`--resume`、`--session-id`、`--fork-session`、位置 prompt 和未知 flag 一律丢弃，避免重复重启时累积 `--resume` 或重放首条 prompt。命令词是裸 `claude` 且未带权限 flag 时不加引号，交给交互式 zsh 的 `claude` alias 补上 `--dangerously-skip-permissions`（yolo 会话因此保持 yolo）；完整路径或已带权限 flag 的 argv 会加引号，避免 alias 再补一次造成重复。
 
-`agent.*` 是宿主保留命名空间：OSC 1337 `SetUserVar` 对 `agent.` 前缀的名字直接丢弃，防止不可信终端输出注入恢复命令；只有 `set-user-var`（mux PDU）能写。`agent_state` 不受影响。恢复时不再把 user vars 写回新 pane，新进程自己的 SessionStart 会重新发布。用 `agent.restore_argv` 启动的 pane，其 `SpawnInfo` 记录保存时的基础 argv，避免重复 save/restore 累积参数。
+`agent.*` 是宿主保留命名空间：OSC 1337 `SetUserVar` 对 `agent.` 前缀的名字直接丢弃，防止不可信终端输出注入恢复命令；只有 `set-user-var`（mux PDU）能写。`agent_state` 不受影响。连续恢复多个带 `agent.restore_argv` 的 pane 时自动错峰间隔 1.5 秒（单次恢复总错峰预算上限 30 秒，避免触发 mux 60 秒读超时），普通 shell pane 不延迟；用于错开 `agy` 秒级默认日志名、减少 SQLite 索引锁竞争并打散后台 6 分钟轮询锁相。Claude 恢复时不回写 user vars（其 SessionStart 启动即重新发布）；`agy --conversation` 在首轮对话前不触发 SessionStart/PreInvocation，因此在恢复 `agent.name=agy` 的 pane 时回填 `agent.name`/`agent.session_id`/`agent.shutdown`/`agent.restore_argv`/`agent.title`（不回填瞬态 `agent_state`），使未对话前的标签标题、优雅关闭与再次保存均正常，且退出后仍由前台进程检查自动清除。用 `agent.restore_argv` 启动的 pane，其 `SpawnInfo` 记录保存时的基础 argv，避免重复 save/restore 累积参数。
 
 `agent.resume_args` 已废弃：restore 忽略并记日志（同时存在 `agent.restore_argv` 时降为 debug，只有它单独存在时才 warning，因为那时会话无法恢复）。`--legacy-claude-pending` 一次性适配器已删除；旧 hook 记录的会话由 `session-tabs.sh republish` 在重启前转换成 `agent.restore_argv`（republish 只写这一个变量：旧 hook 已经写过 name/session_id/shutdown，给崩溃后的普通 shell 补 shutdown 会让 close-agent-sessions 空等超时）。
 

@@ -45,9 +45,19 @@ pub const AGENT_RESUME_ARGS: &str = "agent.resume_args";
 pub const AGENT_SHUTDOWN: &str = "agent.shutdown";
 pub const AGENT_NAME: &str = "agent.name";
 const AGENT_SESSION_ID: &str = "agent.session_id";
+const AGENT_TITLE: &str = "agent.title";
 const SESSION_VERSION: u32 = 3;
 const HOST_DOMAIN: &str = "local";
 const MAX_RESTORE_DIAGNOSTICS: usize = 16;
+/// Minimum spacing between consecutive `agent.restore_argv` pane spawns.
+/// Prevents simultaneous restored agents (notably `agy`, whose default log
+/// filename has 1-second resolution and no PID) from clobbering the same log
+/// file, contending on its SQLite search index, and lockstepping periodic
+/// background API polls.
+const AGENT_RESTORE_STAGGER: Duration = Duration::from_millis(1500);
+/// Upper bound on total stagger delay in one `restore_workspace` call so
+/// large workspaces stay safely below the default 60s mux client read timeout.
+const MAX_AGENT_RESTORE_STAGGER_TOTAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SpawnInfo {
@@ -325,6 +335,115 @@ mod tests {
         assert!(info.argv.is_empty());
         assert_eq!(info.cwd.as_deref(), Some("/tmp"));
         assert!(restored_spawn_info(&pane_with_vars(&["sh"], &[]), None).is_none());
+    }
+
+    #[test]
+    fn agent_restore_stagger_spaces_only_agent_spawns_within_budget() {
+        let t0 = Instant::now();
+        let mut stagger =
+            AgentRestoreStagger::new(Duration::from_millis(1500), Duration::from_millis(2000));
+
+        // Plain panes and the first agent pane never wait.
+        assert_eq!(stagger.next_delay(false, t0), None);
+        stagger.record_spawn(false, t0);
+        assert_eq!(stagger.next_delay(true, t0), None);
+        stagger.record_spawn(true, t0);
+
+        // Plain panes after an agent spawn still do not wait or reset the timer.
+        assert_eq!(stagger.next_delay(false, t0), None);
+        stagger.record_spawn(false, t0 + Duration::from_millis(200));
+
+        // Second agent pane waits the remaining interval.
+        let t1 = t0 + Duration::from_millis(400);
+        assert_eq!(
+            stagger.next_delay(true, t1),
+            Some(Duration::from_millis(1100))
+        );
+        // Simulate a failed second spawn: `record_spawn` is not called, so once
+        // the waited time has elapsed the next agent pane spawns immediately.
+        let t2 = t1 + Duration::from_millis(1100);
+        assert_eq!(stagger.next_delay(true, t2), None);
+        stagger.record_spawn(true, t2);
+
+        // Third agent pane is clamped by the remaining total budget (2000 - 1100 = 900ms).
+        assert_eq!(
+            stagger.next_delay(true, t2),
+            Some(Duration::from_millis(900))
+        );
+        let t3 = t2 + Duration::from_millis(900);
+        stagger.record_spawn(true, t3);
+
+        // Budget exhausted: further agent panes proceed without sleeping.
+        assert_eq!(stagger.next_delay(true, t3), None);
+    }
+
+    #[test]
+    fn restored_agent_user_vars_reseed_agy_metadata_only() {
+        let agy = pane_with_vars(
+            &["zsh", "-i"],
+            &[
+                (AGENT_NAME, "agy"),
+                (AGENT_SESSION_ID, "conv-123"),
+                (AGENT_SHUTDOWN, "1"),
+                (AGENT_RESTORE_ARGV, r#"["agy","--conversation","conv-123"]"#),
+                (AGENT_TITLE, "RF对时"),
+                (AGENT_RESUME_ARGS, r#"["--old"]"#),
+                ("agent_state", "running:1796806850"),
+                ("other", "keep-out"),
+            ],
+        );
+        assert_eq!(
+            restored_agent_user_vars(&agy, true),
+            vec![
+                (AGENT_NAME, "agy"),
+                (AGENT_SESSION_ID, "conv-123"),
+                (AGENT_SHUTDOWN, "1"),
+                (AGENT_RESTORE_ARGV, r#"["agy","--conversation","conv-123"]"#),
+                (AGENT_TITLE, "RF对时"),
+            ]
+        );
+        // Plain restore (no valid restore_argv) must not re-seed agent vars.
+        assert!(restored_agent_user_vars(&agy, false).is_empty());
+
+        // Empty values are omitted.
+        let empty_title = pane_with_vars(
+            &["zsh", "-i"],
+            &[
+                (AGENT_NAME, "agy"),
+                (AGENT_RESTORE_ARGV, r#"["agy","--conversation","conv-123"]"#),
+                (AGENT_TITLE, ""),
+            ],
+        );
+        assert_eq!(
+            restored_agent_user_vars(&empty_title, true),
+            vec![
+                (AGENT_NAME, "agy"),
+                (AGENT_RESTORE_ARGV, r#"["agy","--conversation","conv-123"]"#),
+            ]
+        );
+
+        // Claude Code publishes its own vars from SessionStart and has no
+        // foreground-process guard on exit, so restore must not re-seed them.
+        let claude = pane_with_vars(
+            &["zsh", "-i"],
+            &[
+                (AGENT_NAME, "claude"),
+                (AGENT_SESSION_ID, "sid-1"),
+                (AGENT_SHUTDOWN, "1"),
+                (
+                    AGENT_RESTORE_ARGV,
+                    r#"["zsh","-i","-c","claude --resume sid-1"]"#,
+                ),
+                (AGENT_TITLE, "Claude"),
+            ],
+        );
+        assert!(restored_agent_user_vars(&claude, true).is_empty());
+
+        let unnamed = pane_with_vars(
+            &["zsh", "-i"],
+            &[(AGENT_RESTORE_ARGV, r#"["agent"]"#), (AGENT_SHUTDOWN, "1")],
+        );
+        assert!(restored_agent_user_vars(&unnamed, true).is_empty());
     }
 
     #[test]
@@ -959,6 +1078,110 @@ fn skip_domain_fixup(pane: &PaneState, command: Option<&RestoreCommand>) -> bool
     pane.skip_domain_fixup && command.is_some_and(|cmd| !cmd.used_restore_argv)
 }
 
+/// Space out consecutive `agent.restore_argv` spawns without delaying plain
+/// shell panes or letting a very large workspace exceed the client read timeout.
+struct AgentRestoreStagger {
+    interval: Duration,
+    max_total: Duration,
+    total_slept: Duration,
+    last_spawn: Option<Instant>,
+}
+
+impl AgentRestoreStagger {
+    fn new(interval: Duration, max_total: Duration) -> Self {
+        Self {
+            interval,
+            max_total,
+            total_slept: Duration::ZERO,
+            last_spawn: None,
+        }
+    }
+
+    fn next_delay(&mut self, used_restore_argv: bool, now: Instant) -> Option<Duration> {
+        if !used_restore_argv {
+            return None;
+        }
+        let last = self.last_spawn?;
+        let remaining_budget = self.max_total.saturating_sub(self.total_slept);
+        if remaining_budget.is_zero() {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(last);
+        let wait = self.interval.saturating_sub(elapsed).min(remaining_budget);
+        if wait.is_zero() {
+            return None;
+        }
+        self.total_slept = self.total_slept.saturating_add(wait);
+        Some(wait)
+    }
+
+    fn record_spawn(&mut self, used_restore_argv: bool, now: Instant) {
+        if used_restore_argv {
+            self.last_spawn = Some(now);
+        }
+    }
+}
+
+/// `agy --conversation <id>` does not fire a `SessionStart` hook until the
+/// user sends a prompt (via `PreInvocation`), so without re-seeding its saved
+/// `agent.*` metadata a freshly restored pane loses its tab title, graceful
+/// shutdown marker, and session restore command on any save/restart before
+/// its first turn. Re-seeding is safe for `agy` because `save-workspace` and
+/// `close-agent-sessions` both verify that the pane's foreground process is
+/// still `agy`. Claude Code fires `SessionStart` on launch and drops to an
+/// interactive shell on failure (with no foreground-process guard), so its
+/// vars stay unpublished until its own hook runs.
+fn restored_agent_user_vars<'a>(
+    pane: &'a PaneState,
+    used_restore_argv: bool,
+) -> Vec<(&'static str, &'a str)> {
+    if !used_restore_argv {
+        return Vec::new();
+    }
+    if pane.user_vars.get(AGENT_NAME).map(String::as_str) != Some("agy") {
+        return Vec::new();
+    }
+    // Publish `agent.session_id` before `agent.title` so Lua's
+    // `user-var-changed` handler already sees the session id when updating
+    // the window/tab title. Never re-seed transient `agent_state` or
+    // obsolete `agent.resume_args`.
+    [
+        AGENT_NAME,
+        AGENT_SESSION_ID,
+        AGENT_SHUTDOWN,
+        AGENT_RESTORE_ARGV,
+        AGENT_TITLE,
+    ]
+    .iter()
+    .copied()
+    .filter_map(|key| {
+        pane.user_vars
+            .get(key)
+            .filter(|value| !value.is_empty())
+            .map(|value| (key, value.as_str()))
+    })
+    .collect()
+}
+
+fn apply_restored_agent_user_vars(
+    mux: &Mux,
+    pane: &Arc<dyn Pane>,
+    saved: &PaneState,
+    used_restore_argv: bool,
+) {
+    let pane_id = pane.pane_id();
+    for (name, value) in restored_agent_user_vars(saved, used_restore_argv) {
+        pane.set_user_var(name, Some(value));
+        mux.notify(crate::MuxNotification::Alert {
+            pane_id,
+            alert: wezterm_term::Alert::SetUserVar {
+                name: name.to_string(),
+                value: value.to_string(),
+            },
+        });
+    }
+}
+
 /// Serializable state for one pane, or `None` when the pane has no local
 /// spawn command (ssh/tmux); such panes are pruned instead of being silently
 /// replaced by the default shell.
@@ -994,6 +1217,7 @@ fn pane_state(pane: &Arc<dyn Pane>) -> Option<PaneState> {
             AGENT_SHUTDOWN,
             AGENT_RESTORE_ARGV,
             AGENT_RESUME_ARGS,
+            AGENT_TITLE,
         ] {
             user_vars.remove(key);
         }
@@ -1171,6 +1395,7 @@ fn build_layout_node<'a>(
     anchor: Arc<dyn Pane>,
     leaf_pane_ids: &'a mut [Option<PaneId>],
     errors: &'a mut Vec<String>,
+    stagger: &'a mut AgentRestoreStagger,
 ) -> Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
     Box::pin(async move {
         let LayoutNode::Split {
@@ -1202,8 +1427,12 @@ fn build_layout_node<'a>(
         let outcome = match (size, panes.get(second_leaf)) {
             (Some(size), Some(second_state)) if leaf_pane_ids[second_leaf].is_none() => {
                 let command = command_for(second_state);
+                let used_restore_argv = command.as_ref().is_some_and(|cmd| cmd.used_restore_argv);
                 let skip_fixup = skip_domain_fixup(second_state, command.as_ref());
                 let spawn_info = restored_spawn_info(second_state, command.as_ref());
+                if let Some(delay) = stagger.next_delay(used_restore_argv, Instant::now()) {
+                    smol::Timer::after(delay).await;
+                }
                 mux.split_pane(
                     anchor.pane_id(),
                     SplitRequest {
@@ -1221,9 +1450,11 @@ fn build_layout_node<'a>(
                 )
                 .await
                 .map(|(pane, _)| {
+                    stagger.record_spawn(used_restore_argv, Instant::now());
                     if spawn_info.is_some() {
                         pane.set_spawn_info(spawn_info);
                     }
+                    apply_restored_agent_user_vars(mux, &pane, second_state, used_restore_argv);
                     pane
                 })
             }
@@ -1242,9 +1473,18 @@ fn build_layout_node<'a>(
                 None
             }
         };
-        build_layout_node(mux, panes, first, anchor, leaf_pane_ids, errors).await;
+        build_layout_node(mux, panes, first, anchor, leaf_pane_ids, errors, stagger).await;
         if let Some(second_pane) = second_pane {
-            build_layout_node(mux, panes, second, second_pane, leaf_pane_ids, errors).await;
+            build_layout_node(
+                mux,
+                panes,
+                second,
+                second_pane,
+                leaf_pane_ids,
+                errors,
+                stagger,
+            )
+            .await;
         }
     })
 }
@@ -1403,6 +1643,8 @@ impl Mux {
         let mut summary = RestoreSummary::default();
         let mut restored_workspaces = Vec::new();
         let mut replacement_workspace = None;
+        let mut agent_stagger =
+            AgentRestoreStagger::new(AGENT_RESTORE_STAGGER, MAX_AGENT_RESTORE_STAGGER_TOTAL);
         for (window_index, saved_window) in state.windows.iter().enumerate() {
             let mut current_window = if window_index == 0 {
                 target_window
@@ -1434,8 +1676,12 @@ impl Mux {
                     continue;
                 };
                 let command = command_for(root_state);
+                let used_restore_argv = command.as_ref().is_some_and(|cmd| cmd.used_restore_argv);
                 let skip_fixup = skip_domain_fixup(root_state, command.as_ref());
                 let spawn_info = restored_spawn_info(root_state, command.as_ref());
+                if let Some(delay) = agent_stagger.next_delay(used_restore_argv, Instant::now()) {
+                    smol::Timer::after(delay).await;
+                }
                 let size = config::configuration().initial_size(0, None);
                 let result = self
                     .spawn_tab_for_restore(
@@ -1449,7 +1695,10 @@ impl Mux {
                     )
                     .await;
                 let (tab, pane, window_id) = match result {
-                    Ok(result) => result,
+                    Ok(result) => {
+                        agent_stagger.record_spawn(used_restore_argv, Instant::now());
+                        result
+                    }
                     Err(err) => {
                         summary.failed += 1;
                         summary.failed_panes += saved_tab.panes.len();
@@ -1464,6 +1713,7 @@ impl Mux {
                 if spawn_info.is_some() {
                     pane.set_spawn_info(spawn_info);
                 }
+                apply_restored_agent_user_vars(self, &pane, root_state, used_restore_argv);
                 let mut leaf_pane_ids = vec![None; saved_tab.panes.len()];
                 leaf_pane_ids[root_leaf] = Some(pane.pane_id());
                 let mut split_errors = Vec::new();
@@ -1475,6 +1725,7 @@ impl Mux {
                         pane,
                         &mut leaf_pane_ids,
                         &mut split_errors,
+                        &mut agent_stagger,
                     )
                     .await;
                 }
