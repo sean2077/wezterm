@@ -47,6 +47,7 @@ use wezterm_input_types::{
     IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle, Modifiers,
     UIKeyCapRendering, WindowDecorations,
 };
+use wezterm_term::config::ScrollEmulation;
 use wezterm_term::TerminalSize;
 
 #[derive(Debug, Clone, FromDynamic, ToDynamic, ConfigMeta)]
@@ -851,8 +852,20 @@ pub struct Config {
     #[dynamic(default)]
     pub use_resize_increments: bool,
 
-    #[dynamic(default = "default_alternate_buffer_wheel_scroll_speed")]
-    pub alternate_buffer_wheel_scroll_speed: u8,
+    #[dynamic(
+        default = "default_one_point_oh",
+        validate = "validate_mouse_scroll_factor"
+    )]
+    pub mouse_scroll_factor: f32,
+
+    #[dynamic(default)]
+    pub mouse_scroll_alternate_buffer_emulation: ScrollEmulation,
+
+    #[dynamic(
+        default,
+        deprecated = "this option has been replaced with `mouse_scroll_alternate_buffer_emulation`, and will be removed in a future release"
+    )]
+    pub alternate_buffer_wheel_scroll_speed: Option<u8>,
 
     #[dynamic(default = "default_status_update_interval")]
     pub status_update_interval: u64,
@@ -1011,6 +1024,14 @@ impl Config {
         self.hyperlink_accent_rules
             .iter()
             .find(|rule| !rule.prefix.is_empty() && uri.starts_with(rule.prefix.as_str()))
+    }
+
+    /// Lines to scroll per mouse wheel tick.
+    ///
+    /// `default_base` is scaled by the configured `mouse_scroll_factor`.
+    /// The caller supplies `default_base` so that the platform default may come from the OS.
+    pub fn mouse_scroll_lines_per_tick(&self, default_base: f64) -> f64 {
+        default_base * self.mouse_scroll_factor as f64
     }
 
     /// It is relatively expensive to parse all the ssh config files,
@@ -1791,6 +1812,16 @@ fn validate_scrollback_lines(value: &usize) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_mouse_scroll_factor(value: &f32) -> Result<(), String> {
+    if !(value.is_finite() && 0.0 < *value && *value <= 42.0) {
+        return Err(format!(
+            "Illegal value {value} for mouse_scroll_factor; \
+             it must be a finite number between 0.0 (excluded) and 42.0!"
+        ));
+    }
+    Ok(())
+}
+
 fn default_initial_rows() -> u16 {
     24
 }
@@ -1961,10 +1992,6 @@ fn default_status_update_interval() -> u64 {
     1_000
 }
 
-fn default_alternate_buffer_wheel_scroll_speed() -> u8 {
-    3
-}
-
 fn default_num_alphabet() -> String {
     // Note: vi motion keys are intentionally excluded from this alphabet
     "1234567890abcdefghilmnopqrstuvwxyz".to_string()
@@ -2107,12 +2134,21 @@ pub enum VerticalWindowContentAlignment {
 }
 
 #[derive(FromDynamic, ToDynamic, Clone, Copy, Debug, PartialEq, Eq)]
+#[dynamic(fallback = "bool")]
 pub enum NewlineCanon {
-    // FIXME: also allow deserialziing from bool
     None,
     LineFeed,
     CarriageReturn,
     CarriageReturnAndLineFeed,
+}
+
+impl From<bool> for NewlineCanon {
+    fn from(value: bool) -> Self {
+        match value {
+            true => NewlineCanon::CarriageReturnAndLineFeed,
+            false => NewlineCanon::None,
+        }
+    }
 }
 
 #[derive(FromDynamic, ToDynamic, Clone, Copy, Debug, Default)]
@@ -2254,7 +2290,8 @@ impl FromDynamic for NewTabPosition {
     }
 }
 
-#[derive(Debug, ToDynamic, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, FromDynamic, ToDynamic, Clone, Copy, PartialEq, Eq, Default)]
+#[dynamic(fallback = "bool")]
 pub enum BoldBrightening {
     /// Bold doesn't influence palette selection
     No,
@@ -2265,25 +2302,11 @@ pub enum BoldBrightening {
     BrightOnly,
 }
 
-impl FromDynamic for BoldBrightening {
-    fn from_dynamic(
-        value: &wezterm_dynamic::Value,
-        options: wezterm_dynamic::FromDynamicOptions,
-    ) -> Result<Self, wezterm_dynamic::Error> {
-        match String::from_dynamic(value, options) {
-            Ok(s) => match s.as_str() {
-                "No" => Ok(Self::No),
-                "BrightAndBold" => Ok(Self::BrightAndBold),
-                "BrightOnly" => Ok(Self::BrightOnly),
-                s => Err(wezterm_dynamic::Error::Message(format!(
-                    "`{s}` is not valid, use one of `No`, `BrightAndBold` or `BrightOnly`"
-                ))),
-            },
-            Err(err) => match bool::from_dynamic(value, options) {
-                Ok(true) => Ok(Self::BrightAndBold),
-                Ok(false) => Ok(Self::No),
-                Err(_) => Err(err),
-            },
+impl From<bool> for BoldBrightening {
+    fn from(value: bool) -> Self {
+        match value {
+            true => Self::BrightAndBold,
+            false => Self::No,
         }
     }
 }
