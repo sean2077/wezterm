@@ -1,6 +1,8 @@
 use crate::tabbar::TabBarItem;
+use crate::termwindow::render::fancy_tab_bar::collect_fancy_tab_slots;
 use crate::termwindow::{
-    GuiWin, MouseCapture, PositionedSplit, ScrollHit, TermWindowNotif, UIItem, UIItemType, TMB,
+    GuiWin, MouseCapture, PositionedSplit, ScrollHit, TabDragState, TermWindowNotif, UIItem,
+    UIItemType, TMB,
 };
 use ::window::{
     CursorIcon, MouseButtons as WMB, MouseEvent, MouseEventKind as WMEK, MousePress,
@@ -22,6 +24,77 @@ use termwiz::surface::Line;
 use wezterm_dynamic::ToDynamic;
 use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
 use wezterm_term::{ClickPosition, LastMouseClick, StableRowIndex};
+
+/// Logical pixels the pointer must move horizontally before a tab click turns
+/// into a drag-to-reorder gesture.
+const TAB_DRAG_THRESHOLD_LOGICAL_PX: f32 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TabSlot {
+    pub tab_idx: usize,
+    pub min_x: f32,
+    pub max_x: f32,
+}
+
+pub(crate) fn tab_drag_threshold_px(dpi: usize) -> f32 {
+    let scale = (dpi as f32 / 96.0).max(1.0);
+    (TAB_DRAG_THRESHOLD_LOGICAL_PX * scale).round().max(4.0)
+}
+
+/// Clamped visual left edge of the dragged tab within the visible tab strip.
+pub(crate) fn tab_drag_visual_min(
+    slots: &[TabSlot],
+    cur_pos: usize,
+    current_x: f32,
+    grab_offset_x: f32,
+) -> Option<f32> {
+    let cur = slots.get(cur_pos)?;
+    let strip_min = slots.first()?.min_x;
+    let strip_max = slots.last()?.max_x;
+    let drag_w = (cur.max_x - cur.min_x).max(0.0);
+    let clamped_grab = grab_offset_x.clamp(0.0, drag_w);
+    let max_min = (strip_max - drag_w).max(strip_min);
+    Some((current_x - clamped_grab).clamp(strip_min, max_min))
+}
+
+/// Target position in `slots` for a tab currently at `cur_pos` whose clamped
+/// visual left edge is `visual_min`.
+///
+/// Moving right crosses neighbor `R` once `visual_max > r_mid`, and moving left
+/// crosses neighbor `L` once `visual_min < l_mid`.  Because both directions
+/// share the exact same boundary `prefix_x + width(other) / 2` for any
+/// combination of tab widths, swapping cannot oscillate on either uniform or
+/// variable-width tab bars.
+pub(crate) fn tab_drag_target_slot(slots: &[TabSlot], cur_pos: usize, visual_min: f32) -> usize {
+    if slots.len() <= 1 || cur_pos >= slots.len() {
+        return cur_pos;
+    }
+    let drag_w = (slots[cur_pos].max_x - slots[cur_pos].min_x).max(0.0);
+    let visual_max = visual_min + drag_w;
+
+    let mut target = cur_pos;
+    while target + 1 < slots.len() {
+        let next = slots[target + 1];
+        let r_mid = (next.min_x + next.max_x) * 0.5;
+        if visual_max > r_mid {
+            target += 1;
+        } else {
+            break;
+        }
+    }
+    if target == cur_pos {
+        while target > 0 {
+            let prev = slots[target - 1];
+            let l_mid = (prev.min_x + prev.max_x) * 0.5;
+            if visual_min < l_mid {
+                target -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    target
+}
 
 impl super::TermWindow {
     fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
@@ -133,9 +206,21 @@ impl super::TermWindow {
                     // Completed a drag
                     return;
                 }
+                if press == &MousePress::Left && self.tab_drag.is_some() {
+                    self.finish_tab_drag(context);
+                    return;
+                }
             }
 
             WMEK::Press(ref press) => {
+                if press != &MousePress::Left && self.is_tab_drag_active() {
+                    // Ignore accidental middle/right clicks while dragging a tab.
+                    return;
+                }
+                if press == &MousePress::Left && self.tab_drag.is_some() {
+                    self.finish_tab_drag(context);
+                }
+
                 capture_mouse = true;
 
                 // Perform click counting
@@ -183,6 +268,14 @@ impl super::TermWindow {
                     self.drag_ui_item(item, start_event, x, y, event, context);
                     return;
                 }
+
+                if self.tab_drag.is_some() {
+                    self.drag_tab(event, context);
+                    return;
+                }
+            }
+            WMEK::VertWheel(_) | WMEK::HorzWheel(_) if self.is_tab_drag_active() => {
+                return;
             }
             _ => {}
         }
@@ -246,8 +339,168 @@ impl super::TermWindow {
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
         self.current_mouse_event = None;
+        if self.tab_drag.is_some() && !self.current_mouse_buttons.contains(&MousePress::Left) {
+            self.finish_tab_drag(context);
+        }
         self.update_title();
+        if !self.is_tab_drag_active() {
+            context.set_cursor(Some(CursorIcon::Default));
+        }
+        context.invalidate();
+    }
+
+    fn tab_slots_for_drag(&mut self) -> Vec<TabSlot> {
+        if self.config.use_fancy_tab_bar {
+            if self.fancy_tab_bar.is_none() && self.render_state.is_some() {
+                let palette = self.palette().clone();
+                if let Ok(tab_bar) = self.build_fancy_tab_bar(&palette) {
+                    self.fancy_tab_bar.replace(tab_bar);
+                }
+            }
+            if let Some(computed) = self.fancy_tab_bar.as_ref() {
+                let slots = collect_fancy_tab_slots(computed);
+                if !slots.is_empty() {
+                    return slots;
+                }
+            }
+        } else {
+            let items =
+                self.tab_bar
+                    .compute_ui_items(0, 1, self.render_metrics.cell_size.width as usize);
+            let slots: Vec<TabSlot> = items
+                .into_iter()
+                .filter_map(|item| match item.item_type {
+                    UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) if item.width > 0 => {
+                        Some(TabSlot {
+                            tab_idx,
+                            min_x: item.x as f32,
+                            max_x: (item.x + item.width) as f32,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !slots.is_empty() {
+                return slots;
+            }
+        }
+
+        self.ui_items
+            .iter()
+            .filter_map(|item| match item.item_type {
+                UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) if item.width > 0 => {
+                    Some(TabSlot {
+                        tab_idx,
+                        min_x: item.x as f32,
+                        max_x: (item.x + item.width) as f32,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finish_tab_drag(&mut self, context: &dyn WindowOps) {
+        let Some(drag) = self.tab_drag.take() else {
+            return;
+        };
+        if drag.active {
+            self.last_ui_item = None;
+            context.set_cursor(Some(CursorIcon::Default));
+            self.update_title_post_status();
+            context.invalidate();
+        }
+    }
+
+    pub(crate) fn cancel_tab_drag(&mut self, context: &dyn WindowOps) -> bool {
+        if !self.is_tab_drag_active() {
+            return false;
+        }
+        let Some(drag) = self.tab_drag.take() else {
+            return false;
+        };
+        self.current_mouse_capture = None;
+        self.last_ui_item = None;
+
+        let restore = {
+            let mux = Mux::get();
+            mux.get_window(self.mux_window_id).and_then(|window| {
+                let count = window.count_tabs();
+                if count == 0 {
+                    return None;
+                }
+                let cur_idx = window.get_tab_idx_for_id(drag.tab_id)?;
+                let target_idx = drag.origin_idx.min(count - 1);
+                (cur_idx != target_idx).then_some((cur_idx, target_idx))
+            })
+        };
+        if let Some((cur_idx, target_idx)) = restore {
+            let _ = self.move_tab_to_idx(cur_idx, target_idx);
+        }
+
         context.set_cursor(Some(CursorIcon::Default));
+        self.update_title_post_status();
+        context.invalidate();
+        true
+    }
+
+    fn drag_tab(&mut self, event: MouseEvent, context: &dyn WindowOps) {
+        if !event.mouse_buttons.contains(WMB::LEFT)
+            || !self.show_tab_bar
+            || self.get_modal().is_some()
+        {
+            self.finish_tab_drag(context);
+            return;
+        }
+
+        let current_x = event.coords.x as f32;
+        let (tab_id, grab_offset_x, just_activated) = {
+            let Some(drag) = self.tab_drag.as_mut() else {
+                return;
+            };
+            drag.current_x = current_x;
+            let mut just_activated = false;
+            if !drag.active {
+                let threshold = tab_drag_threshold_px(self.dimensions.dpi);
+                if (current_x - drag.press_x).abs() < threshold {
+                    return;
+                }
+                drag.active = true;
+                just_activated = true;
+            }
+            (drag.tab_id, drag.grab_offset_x, just_activated)
+        };
+
+        let cur_idx = {
+            let mux = Mux::get();
+            let idx = match mux.get_window(self.mux_window_id) {
+                Some(window) if window.count_tabs() > 1 => window.get_tab_idx_for_id(tab_id),
+                _ => None,
+            };
+            idx
+        };
+        let Some(cur_idx) = cur_idx else {
+            self.finish_tab_drag(context);
+            return;
+        };
+
+        if just_activated {
+            self.update_title_post_status();
+        }
+
+        let slots = self.tab_slots_for_drag();
+        if let Some(cur_pos) = slots.iter().position(|slot| slot.tab_idx == cur_idx) {
+            if let Some(visual_min) = tab_drag_visual_min(&slots, cur_pos, current_x, grab_offset_x)
+            {
+                let target_pos = tab_drag_target_slot(&slots, cur_pos, visual_min);
+                if target_pos != cur_pos {
+                    let target_idx = slots[target_pos].tab_idx;
+                    let _ = self.move_tab_to_idx(cur_idx, target_idx);
+                }
+            }
+        }
+
+        context.set_cursor(Some(CursorIcon::Grabbing));
         context.invalidate();
     }
 
@@ -364,8 +617,8 @@ impl super::TermWindow {
     ) {
         self.last_ui_item.replace(item.clone());
         match item.item_type {
-            UIItemType::TabBar(item) => {
-                self.mouse_event_tab_bar(item, event, context);
+            UIItemType::TabBar(tab_item) => {
+                self.mouse_event_tab_bar(tab_item, item, event, context);
             }
             UIItemType::AboveScrollThumb => {
                 self.mouse_event_above_scroll_thumb(item, pane, event, context);
@@ -456,13 +709,50 @@ impl super::TermWindow {
     pub fn mouse_event_tab_bar(
         &mut self,
         item: TabBarItem,
+        ui_item: UIItem,
         event: MouseEvent,
         context: &dyn WindowOps,
     ) {
         match event.kind {
             WMEK::Press(MousePress::Left) => match item {
                 TabBarItem::Tab { tab_idx, .. } => {
+                    let tab_slot = if self.config.use_fancy_tab_bar {
+                        self.fancy_tab_bar.as_ref().and_then(|computed| {
+                            collect_fancy_tab_slots(computed)
+                                .into_iter()
+                                .find(|slot| slot.tab_idx == tab_idx)
+                        })
+                    } else {
+                        None
+                    };
+                    let tab_info = {
+                        let mux = Mux::get();
+                        mux.get_window(self.mux_window_id).and_then(|window| {
+                            let count = window.count_tabs();
+                            let tab_id = window.get_tab_at_idx(tab_idx)?.tab_id();
+                            Some((tab_id, count))
+                        })
+                    };
+
                     self.activate_tab(tab_idx as isize).ok();
+
+                    if let Some((tab_id, count)) = tab_info {
+                        if count > 1 {
+                            let press_x = event.coords.x as f32;
+                            let (min_x, width) = match tab_slot {
+                                Some(slot) => (slot.min_x, (slot.max_x - slot.min_x).max(0.0)),
+                                None => (ui_item.x as f32, ui_item.width as f32),
+                            };
+                            self.tab_drag = Some(TabDragState {
+                                tab_id,
+                                origin_idx: tab_idx,
+                                press_x,
+                                current_x: press_x,
+                                grab_offset_x: (press_x - min_x).clamp(0.0, width),
+                                active: false,
+                            });
+                        }
+                    }
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
@@ -1049,5 +1339,112 @@ fn mouse_press_to_tmb(press: &MousePress) -> TMB {
         MousePress::Left => TMB::Left,
         MousePress::Right => TMB::Right,
         MousePress::Middle => TMB::Middle,
+    }
+}
+
+#[cfg(test)]
+mod tab_drag_tests {
+    use super::*;
+
+    fn slot(tab_idx: usize, min_x: f32, max_x: f32) -> TabSlot {
+        TabSlot {
+            tab_idx,
+            min_x,
+            max_x,
+        }
+    }
+
+    fn layout_widths(widths: &[f32]) -> Vec<TabSlot> {
+        let mut x = 10.0;
+        widths
+            .iter()
+            .enumerate()
+            .map(|(idx, &w)| {
+                let s = slot(idx, x, x + w);
+                x += w;
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn threshold_scales_with_dpi() {
+        assert_eq!(tab_drag_threshold_px(96), 5.0);
+        assert_eq!(tab_drag_threshold_px(144), 8.0);
+        assert_eq!(tab_drag_threshold_px(192), 10.0);
+        assert_eq!(tab_drag_threshold_px(72), 5.0);
+    }
+
+    #[test]
+    fn visual_min_clamps_to_tab_strip_and_grab_offset() {
+        let slots = layout_widths(&[100.0, 100.0, 100.0]);
+        // Strip is [10, 310]; tab 1 width is 100, so visual_min must stay in [10, 210].
+        assert_eq!(tab_drag_visual_min(&slots, 1, 160.0, 50.0), Some(110.0));
+        assert_eq!(tab_drag_visual_min(&slots, 1, -50.0, 50.0), Some(10.0));
+        assert_eq!(tab_drag_visual_min(&slots, 1, 500.0, 50.0), Some(210.0));
+        // Oversized stale grab offset clamps to drag width (100).
+        assert_eq!(tab_drag_visual_min(&slots, 1, 200.0, 250.0), Some(100.0));
+        assert_eq!(tab_drag_visual_min(&slots, 1, 200.0, -30.0), Some(200.0));
+    }
+
+    #[test]
+    fn uniform_width_swaps_at_neighbor_midpoint_without_oscillation() {
+        let slots = layout_widths(&[100.0, 100.0, 100.0]);
+        // Tab 0 is [10, 110], Tab 1 is [110, 210] (midpoint 160).
+        assert_eq!(tab_drag_target_slot(&slots, 0, 59.0), 0); // visual_max 159 <= 160
+        assert_eq!(tab_drag_target_slot(&slots, 0, 60.0), 0); // visual_max 160 == 160
+        assert_eq!(tab_drag_target_slot(&slots, 0, 61.0), 1); // visual_max 161 > 160
+
+        // After swapping 0 <-> 1, the dragged tab is at slot 1 ([110, 210]),
+        // left neighbor is [10, 110] (midpoint 60). Same visual_min=61 must NOT swap back.
+        assert_eq!(tab_drag_target_slot(&slots, 1, 61.0), 1);
+        assert_eq!(tab_drag_target_slot(&slots, 1, 60.0), 1);
+        assert_eq!(tab_drag_target_slot(&slots, 1, 59.0), 0);
+    }
+
+    #[test]
+    fn variable_width_wide_over_narrow_never_oscillates() {
+        // Wide tab 0: [10, 310] (w=300); narrow tab 1: [310, 410] (w=100, mid=360).
+        let before = layout_widths(&[300.0, 100.0]);
+        // visual_min is clamped to [10, 110]. At visual_min=61, visual_max=361 > 360 -> swap!
+        assert_eq!(tab_drag_target_slot(&before, 0, 60.0), 0);
+        assert_eq!(tab_drag_target_slot(&before, 0, 61.0), 1);
+
+        // After swap: narrow tab is [10, 110] (mid=60), wide tab is [110, 410].
+        let after = layout_widths(&[100.0, 300.0]);
+        assert_eq!(tab_drag_target_slot(&after, 1, 61.0), 1);
+        assert_eq!(tab_drag_target_slot(&after, 1, 60.0), 1);
+        assert_eq!(tab_drag_target_slot(&after, 1, 59.0), 0);
+    }
+
+    #[test]
+    fn variable_width_narrow_over_wide_never_oscillates() {
+        // Narrow tab 0: [10, 110] (w=100); wide tab 1: [110, 410] (w=300, mid=260).
+        let before = layout_widths(&[100.0, 300.0]);
+        assert_eq!(tab_drag_target_slot(&before, 0, 160.0), 0);
+        assert_eq!(tab_drag_target_slot(&before, 0, 161.0), 1);
+
+        // After swap: wide tab is [10, 310] (mid=160), narrow tab is [310, 410].
+        let after = layout_widths(&[300.0, 100.0]);
+        assert_eq!(tab_drag_target_slot(&after, 1, 161.0), 1);
+        assert_eq!(tab_drag_target_slot(&after, 1, 160.0), 1);
+        assert_eq!(tab_drag_target_slot(&after, 1, 159.0), 0);
+    }
+
+    #[test]
+    fn fast_flick_crosses_multiple_tabs_in_one_step() {
+        let slots = layout_widths(&[100.0, 100.0, 100.0, 100.0]);
+        // Tab 0 [10, 110] flicked all the way right: visual_min = 310 (visual_max = 410).
+        assert_eq!(tab_drag_target_slot(&slots, 0, 310.0), 3);
+        // Tab 3 [310, 410] flicked all the way left: visual_min = 10.
+        assert_eq!(tab_drag_target_slot(&slots, 3, 10.0), 0);
+    }
+
+    #[test]
+    fn single_tab_or_out_of_bounds_is_noop() {
+        let single = layout_widths(&[200.0]);
+        assert_eq!(tab_drag_target_slot(&single, 0, 10.0), 0);
+        assert_eq!(tab_drag_target_slot(&[], 0, 10.0), 0);
+        assert_eq!(tab_drag_target_slot(&single, 5, 10.0), 5);
     }
 }

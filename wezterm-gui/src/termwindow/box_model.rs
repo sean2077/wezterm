@@ -491,6 +491,15 @@ impl ComputedElement {
         }
     }
 
+    pub fn offset_zindex(&mut self, delta: i8) {
+        self.zindex = self.zindex.saturating_add(delta);
+        if let ComputedElementContent::Children(kids) = &mut self.content {
+            for kid in kids {
+                kid.offset_zindex(delta);
+            }
+        }
+    }
+
     pub fn ui_items(&self) -> Vec<UIItem> {
         self.ui_items_with_hover(|_| false)
     }
@@ -1023,6 +1032,9 @@ impl super::TermWindow {
 
     /// Whether the pointer is over `element` and the UI owns the mouse.
     pub fn is_element_hovered(&self, element: &ComputedElement) -> bool {
+        if self.is_tab_drag_active() {
+            return false;
+        }
         let over = match &self.current_mouse_event {
             Some(event) => {
                 let mouse_x = event.coords.x as f32;
