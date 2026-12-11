@@ -60,7 +60,7 @@ alt screen 滚动条：WezTerm 在 `enable_scroll_bar` 打开时始终绘制右�
 
 `config.quake` 让一个专用 WezTerm 实例作为 Guake 式下拉终端：窗口在登录时隐藏启动，注册全局热键（例如 F3），按热键在“隐藏”和“工作区顶部矩形”之间切换；支持置顶、失焦收起、关闭即隐藏。实现位于 `window/src/os/windows/quake.rs`，使用 `RegisterHotKey` + `WM_HOTKEY`，窗口样式设为 `WS_EX_TOOLWINDOW`，因此不出现在任务栏或 Alt+Tab。
 
-用 `--config-file` 指定 `quake.lua`，以 `start --class <专用类名> --quake-instance` 确保该类只有一个 Quake 窗口。开始菜单再加 `--quake-show`，显示已有窗口或在首次启动后显示。普通窗口按 class 协调冷启动，后续启动等到首个实例发布 socket。Quake 按专用类名协调，等到原生窗口就绪。`quake.lua` 使用 `config.quake`、`window_decorations = "NONE"` 和 `tab_bar_at_bottom = true`。热键注册失败时窗口回落为可见状态。有热键时 `WM_CLOSE` 收起窗口，显式退出使用 `QuitApplication`。`ToggleFullScreen` 在下拉矩形与整个显示器之间切换，F3 收起和呼出会保留当前状态。
+用 `--config-file` 指定 `quake.lua`，以 `start --class <专用类名> --quake-instance` 确保该类只有一个 Quake 窗口。开始菜单再加 `--quake-show`，显示已有窗口或在首次启动后显示。普通窗口按 class 协调冷启动，后续启动等到首个实例发布 socket。Quake 按专用类名协调，等到原生窗口就绪。`quake.lua` 使用 `config.quake`、`window_decorations = "NONE"` 和 `tab_bar_at_bottom = true`。热键注册失败时窗口回落为可见状态。有热键时 `WM_CLOSE` 收起窗口，显式退出使用 `QuitApplication`。`ToggleFullScreen` 在下拉矩形与整个显示器之间切换，全屏时保持置顶且失焦不自动收起（仍可按 F3 收起/呼出，退出全屏后恢复失焦收起）。
 
 `config.tab_bar_uniform_width = true` 让 fancy 标签栏的每个 tab 等宽。预算从扣除系统边框的客户区宽度出发，状态文字、窗口按钮和 `+` 各用统一的布局尺寸。`tab_bar_side_reserve_ratio`（默认 0.6）控制状态文字使用的宽度，`1.0` 保留完整状态文字。
 

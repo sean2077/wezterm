@@ -254,19 +254,33 @@ pub(super) fn wm_hotkey(hwnd: HWND, wparam: WPARAM) -> Option<LRESULT> {
     Some(0)
 }
 
+fn should_hide_on_focus_loss(config: &QuakeConfig, registered: bool, fullscreen: bool) -> bool {
+    config.enabled && config.hide_on_focus_loss && registered && !fullscreen
+}
+
+fn should_be_topmost(config: &QuakeConfig, fullscreen: bool) -> bool {
+    config.always_on_top || fullscreen
+}
+
 /// Hide the window when the new foreground window is outside this window's
 /// root-owner family. Called after `FocusChanged(false)` has been dispatched.
+/// Fullscreen quake windows stay pinned on top until explicitly hidden with
+/// the quake hotkey or exited from fullscreen.
 pub(super) fn focus_lost(hwnd: HWND, config: &QuakeConfig) {
     if !config.enabled || !config.hide_on_focus_loss || hwnd.is_null() {
         return;
     }
     // If the hotkey could not be registered the window is a visible fallback;
     // hiding it here would leave no way back (no hotkey, no taskbar entry).
-    let registered = match rc_from_hwnd(hwnd) {
-        Some(inner) => inner.borrow().quake.registered,
-        None => false,
+    // Fullscreen quake windows stay pinned on top rather than hiding on focus loss.
+    let (registered, fullscreen) = match rc_from_hwnd(hwnd) {
+        Some(inner) => {
+            let inner = inner.borrow();
+            (inner.quake.registered, inner.quake.fullscreen)
+        }
+        None => (false, false),
     };
-    if !registered {
+    if !should_hide_on_focus_loss(config, registered, fullscreen) {
         return;
     }
     if unsafe { IsWindowVisible(hwnd) } == 0 {
@@ -334,7 +348,7 @@ fn show_quake(hwnd: HWND, config: &QuakeConfig, fullscreen: bool) -> Result<(), 
         }
     }
 
-    apply_bounds(hwnd, config, &bounds)?;
+    apply_bounds(hwnd, config, &bounds, fullscreen)?;
 
     unsafe {
         // The borrow is no longer held here, so a synchronous ShowWindow is
@@ -357,7 +371,7 @@ fn reapply_bounds_async(hwnd: HWND, config: &QuakeConfig, fullscreen: bool) {
     let config = config.clone();
     promise::spawn::spawn(async move {
         match quake_bounds(&config, fullscreen)
-            .and_then(|bounds| apply_bounds(hwnd, &config, &bounds))
+            .and_then(|bounds| apply_bounds(hwnd, &config, &bounds, fullscreen))
         {
             Ok(()) => log::debug!("quake: re-applied bounds"),
             Err(err) => log::warn!("quake: re-applying bounds failed: {err}"),
@@ -369,8 +383,13 @@ fn reapply_bounds_async(hwnd: HWND, config: &QuakeConfig, fullscreen: bool) {
 /// Move and size the quake window to `bounds`. Callers must not hold a
 /// `WindowInner` borrow: SetWindowPos can synchronously re-enter the window
 /// proc, which borrows `WindowInner` again.
-fn apply_bounds(hwnd: HWND, config: &QuakeConfig, bounds: &Bounds) -> Result<(), String> {
-    let insert_after = if config.always_on_top {
+fn apply_bounds(
+    hwnd: HWND,
+    config: &QuakeConfig,
+    bounds: &Bounds,
+    fullscreen: bool,
+) -> Result<(), String> {
+    let insert_after = if should_be_topmost(config, fullscreen) {
         HWND_TOPMOST
     } else {
         HWND_NOTOPMOST
@@ -426,7 +445,7 @@ pub(super) fn toggle_fullscreen(inner: &mut WindowInner) {
     let hwnd = inner.hwnd;
     promise::spawn::spawn(async move {
         match quake_bounds(&config, fullscreen)
-            .and_then(|bounds| apply_bounds(hwnd.0, &config, &bounds))
+            .and_then(|bounds| apply_bounds(hwnd.0, &config, &bounds, fullscreen))
         {
             Ok(()) => {
                 log::info!("quake: fullscreen={fullscreen}");
@@ -676,5 +695,30 @@ mod tests {
             modifiers_to_mod(Modifiers::CTRL | Modifiers::ALT),
             (MOD_NOREPEAT | MOD_CONTROL | MOD_ALT) as UINT
         );
+    }
+
+    #[test]
+    fn quake_fullscreen_stays_pinned_on_focus_loss() {
+        let mut config = QuakeConfig::default();
+        config.enabled = true;
+        config.hide_on_focus_loss = true;
+        assert!(should_hide_on_focus_loss(&config, true, false));
+        assert!(!should_hide_on_focus_loss(&config, true, true));
+        assert!(!should_hide_on_focus_loss(&config, false, false));
+
+        config.hide_on_focus_loss = false;
+        assert!(!should_hide_on_focus_loss(&config, true, false));
+    }
+
+    #[test]
+    fn quake_fullscreen_forces_topmost() {
+        let mut config = QuakeConfig::default();
+        config.always_on_top = false;
+        assert!(!should_be_topmost(&config, false));
+        assert!(should_be_topmost(&config, true));
+
+        config.always_on_top = true;
+        assert!(should_be_topmost(&config, false));
+        assert!(should_be_topmost(&config, true));
     }
 }
