@@ -45,11 +45,13 @@ pub struct QuakeConfig {
     #[dynamic(default)]
     pub start_hidden: bool,
 
-    /// Hide the window when it loses focus, unless an owned window has focus.
+    /// Hide the window when it loses focus, unless an owned window has focus
+    /// or the quake window is currently fullscreen (which stays pinned on top).
     #[dynamic(default)]
     pub hide_on_focus_loss: bool,
 
-    /// Keep the window above other windows while it is shown.
+    /// Keep the window above other windows while it is shown. Fullscreen quake
+    /// windows always stay topmost regardless of this setting.
     #[dynamic(default = "default_quake_true")]
     pub always_on_top: bool,
 
