@@ -408,8 +408,17 @@ impl WindowOps for WaylandWindow {
     }
 
     fn close(&self) {
-        WaylandConnection::with_window_inner(self.0, |inner| {
+        let window_id = self.0;
+        WaylandConnection::with_window_inner(window_id, move |inner| {
             inner.close();
+            // Remove the window from the maps, otherwise it, and the
+            // TermWindow and GPU resources that it owns, are never dropped.
+            let conn = WaylandConnection::get().unwrap().wayland();
+            let mut state = conn.wayland_state.borrow_mut();
+            if let Some(window) = inner.window.as_ref() {
+                state.surface_to_pending.remove(&window.wl_surface().id());
+            }
+            state.windows.borrow_mut().remove(&window_id);
             Ok(())
         });
     }
@@ -623,10 +632,23 @@ pub struct WaylandWindowInner {
     ext_background_effect_surface: Option<ExtBackgroundEffectSurfaceV1>,
 }
 
+impl Drop for WaylandWindowInner {
+    fn drop(&mut self) {
+        // The GPU surface of the TermWindow owned by events, and the
+        // GL surface, render to the wl_surface of window, so they
+        // must be dropped before it.
+        self.events = WindowEventSender::new(|_, _| {});
+        self.wegl_surface.take();
+        self.gl_state.take();
+        if let Some(ext_effect_surface) = self.ext_background_effect_surface.take() {
+            ext_effect_surface.destroy();
+        }
+    }
+}
+
 impl WaylandWindowInner {
     fn close(&mut self) {
         self.events.dispatch(WindowEvent::Destroyed);
-        self.window.take();
     }
 
     fn show(&mut self) {
@@ -1365,9 +1387,10 @@ impl WaylandState {
         let surface_data = SurfaceUserData::from_wl(window.wl_surface());
         let window_id = surface_data.window_id;
 
-        let window_inner = self
-            .window_by_id(window_id)
-            .expect("Inner Window should exist");
+        let Some(window_inner) = self.window_by_id(window_id) else {
+            log::trace!("handle_window_event: window {window_id} is gone");
+            return;
+        };
 
         let p = window_inner.borrow().pending_event.clone();
         let mut pending_event = p.lock().unwrap();
@@ -1645,7 +1668,7 @@ impl HasWindowHandle for WaylandWindow {
         let handle = conn
             .wayland()
             .window_by_id(self.0)
-            .expect("window handle invalid!?");
+            .ok_or(HandleError::Unavailable)?;
 
         let inner = handle.borrow();
         let handle = inner.window_handle()?;
