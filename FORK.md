@@ -17,6 +17,7 @@
 |---|---|---|---|
 | windows: resolve the published gui socket name against the runtime dir | cherry-pick 自 [#8181](https://github.com/wezterm/wezterm/pull/8181)（作者 Yoshiyuki Kumon） | 未合并；同类 PR 还有 #7896、#8201 | 上游合并任一修复 [#4456](https://github.com/wezterm/wezterm/issues/4456) 的 PR 之后 |
 | windows: only notify the IME when the cursor rect actually changes<br>windows: reset the cached IME cursor rect on focus/context/composition start | cherry-pick 自 [#8166](https://github.com/wezterm/wezterm/pull/8166)（作者 Yoshiyuki Kumon） | 未合并 | 上游合并 #8166 之后 |
+| wayland: drop closed windows and share the wgpu instance | 移植自 [#8206](https://github.com/wezterm/wezterm/pull/8206)（作者 Zakk）+ 空查找与背景模糊清理加固 | 未合并 | 上游合并 #8206 之后 |
 | gui: prune stale gui-sock files when the GUI starts | 自用 | — | 上游在 GUI 启动路径也清理死 socket 后可删 |
 | windows: add a config-driven quake dropdown mode | 自用 | — | 上游提供等价的全局热键/quake 模式后可删 |
 | windows: toggle quake bounds from the native fullscreen action | 自用 | — | 上游提供等价的 quake 模式后可删 |
@@ -50,6 +51,8 @@ box model 末字丢失：`compute_element` 只保留放得下的字形，内容�
 自用清理补丁：GUI 正常退出会在 `listener.run()` 返回后删除自己的 `gui-sock-<pid>`（`wezterm-gui/src/main.rs`），但崩溃、强杀和隔离测试实例都不走这条路径；这些标记文件放在 `~/.local/share/wezterm`，重启电脑也不会清。上游只在自动更新路径调用 `discover_gui_socks()`，日常启动不调用，死文件会一直留着。补丁在 `async_run_terminal_gui` 开头调用一次 `discover_gui_socks()`；该函数只删除明确返回不存在或拒绝连接、且超过 1 秒的 socket；权限错误、超时或队列繁忙均保留。Unix 探测最多等待 50 ms，避免已有监听队列拥塞时阻塞 GUI 启动；Windows 沿用其原生 socket 连接方式。正在启动的实例不受影响。同一个启动路径还会删除目标已不存在的 `agent.*` 符号链接（SSH agent 转发按 pane 创建一个，崩溃/强杀后留下断链）；有效链接和普通文件不动。旧命名 `sock` 不在清理范围。
 
 #8166 的影响：Windows 上 `TermWindow::update_text_cursor` 在每帧绘制时都调用 `ImmSetCandidateWindow`（Builtin preedit）或 `ImmSetCompositionWindow`（System preedit），而 IME 每次收到调用都会销毁并重建候选窗，于是组合输入时候选窗每敲一键闪一次（Google 日语输入法、微软 IME、Rime/Weasel 都如此；Claude Code、Codex CLI 这类高频重绘的 TUI 更明显）。补丁缓存上次成功上报给 IME 的光标矩形，位置不变就跳过调用；在 `WM_SETFOCUS`、`WM_IME_SETCONTEXT`、`WM_IME_STARTCOMPOSITION`、`WM_IME_ENDCOMPOSITION` 以及尺寸或配置变化时清缓存，保证重新获得焦点、每次组合开始时至少重新上报一次。
+
+#8206 的影响：Wayland 上 `WaylandWindowInner::close()` 原先只 `self.window.take()` 销毁了 `wl_surface`，从未把窗口从 `WaylandState.windows` 与 `surface_to_pending` 移除，也不释放 `gl_state` / `wegl_surface`（从未调用 `eglDestroySurface`）。一方面每个关闭的窗口都泄漏整套 EGL/GPU 上下文与显存；另一方面在 NVIDIA 595 的 `egl-wayland2` 下，当 `libwayland-client` 把刚释放的 `wl_surface` object ID 复用给新窗口时，`eplWlCreateWindowSurface` 检测到未销毁的旧 `EGLSurface` 仍挂着同一 ID，会对全部 `EGLConfig` 返回 `EGL_BAD_ALLOC`，导致新窗口间歇性打不开。补丁在 `WaylandWindow::close()` 移除两张表中的条目，并通过 `WaylandWindowInner::drop` 按 `events` → `wegl_surface` → `gl_state` → `ext_background_effect_surface` 顺序先于 `wl_surface` 释放资源，同时把 WebGpu 的 `wgpu::Instance` 改为进程内共享（避免 NVIDIA/Wayland 关窗销毁独立 instance 时令其余窗口崩溃），并把 `pointer_window_frame`、`handle_window_event` 和 `HasWindowHandle` 对已移除窗口的查找改为安全跳过/返回错误。
 
 alt screen 滚动条：WezTerm 在 `enable_scroll_bar` 打开时始终绘制右侧滚动条，包括 alternate screen；但 alternate screen 不保留 scrollback（`term/src/screen.rs` 的 `scrollback_size()` 对 alt screen 返回 0），滑块高度等于整条轨道，拖动没有可移动行程，表现为一条拖不动的色条。Claude Code 的 fullscreen 渲染器（`tui: fullscreen`）、`vim`、`less` 等全屏程序都在 alternate screen 中。补丁在 `wezterm-gui/src/termwindow/render/pane.rs` 的绘制条件里加上 `!pane.is_alt_screen_active()`，alt screen 下不绘制滚动条，也不注册 `ScrollThumb`/`AboveScrollThumb`/`BelowScrollThumb` 命中区；右侧 `window_padding` 保留，字符网格宽度不变，退出全屏程序后滚动条恢复。
 
