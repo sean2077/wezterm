@@ -463,14 +463,19 @@ fn is_tab_hover(mouse_x: Option<usize>, x: usize, tab_title_len: usize) -> bool 
 /// pixels.  These are real elements, not characters, so they cannot be
 /// estimated in cells: a Windows glyph button is about four cells wide at
 /// 96 DPI and scales with the DPI.
-fn window_buttons_width(config: &ConfigHandle, metrics: &RenderMetrics, dpi: f32) -> f32 {
+fn window_buttons_width_for_platform(
+    config: &config::Config,
+    metrics: &RenderMetrics,
+    dpi: f32,
+    is_macos: bool,
+) -> f32 {
     let count = config.integrated_title_buttons.len() as f32;
     if count == 0. {
         return 0.;
     }
     match config.integrated_title_button_style {
         IntegratedTitleButtonStyle::MacOsNative => {
-            if cfg!(target_os = "macos") {
+            if is_macos {
                 // Drawn in the native titlebar frame, outside the bar.
                 0.
             } else {
@@ -571,6 +576,28 @@ pub(crate) fn fancy_tab_metrics(
     tab_count: usize,
     is_full_screen: bool,
 ) -> FancyTabMetrics {
+    fancy_tab_metrics_for_platform(
+        config,
+        metrics,
+        dpi,
+        window_px,
+        status_widths,
+        tab_count,
+        is_full_screen,
+        cfg!(target_os = "macos"),
+    )
+}
+
+fn fancy_tab_metrics_for_platform(
+    config: &config::Config,
+    metrics: &RenderMetrics,
+    dpi: f32,
+    window_px: f32,
+    status_widths: (f32, f32),
+    tab_count: usize,
+    is_full_screen: bool,
+    is_macos: bool,
+) -> FancyTabMetrics {
     let cell_px = (metrics.cell_size.width as f32).max(1.);
     let cell_h = metrics.cell_size.height as f32;
     let half_cell = (0.5 * cell_px).floor();
@@ -579,22 +606,26 @@ pub(crate) fn fancy_tab_metrics(
         .window_decorations
         .contains(window::WindowDecorations::INTEGRATED_BUTTONS);
     let buttons_px = if integrated {
-        window_buttons_width(config, metrics, dpi)
+        window_buttons_width_for_platform(config, metrics, dpi, is_macos)
     } else {
         0.
     };
     let native_mac = integrated
         && config.integrated_title_button_style == IntegratedTitleButtonStyle::MacOsNative
-        && cfg!(target_os = "macos");
+        && is_macos;
     let buttons_at_left = integrated
         && config.integrated_title_button_alignment == IntegratedTitleButtonAlignment::Left;
-    let (left_padding, native_button_margin) = if native_mac && !is_full_screen {
-        (70., (4. * cell_px).floor())
-    } else if buttons_at_left && !native_mac {
-        (0., 0.)
-    } else {
-        (half_cell, 0.)
-    };
+    // macOS draws its native traffic lights in the top-left titlebar frame,
+    // never inside a bottom tab bar. Only reserve left clearance when the
+    // fancy tab bar shares that top edge (matching the retro bar).
+    let (left_padding, native_button_margin) =
+        if native_mac && !is_full_screen && !config.tab_bar_at_bottom {
+            (70., (4. * cell_px).floor())
+        } else if buttons_at_left && !native_mac {
+            (0., 0.)
+        } else {
+            (half_cell, 0.)
+        };
     let new_tab_width = (0.5 * cell_h).floor() + 3. * half_cell + 2.;
     let side_fixed = buttons_px + left_padding + native_button_margin;
     let show_new_tab =
@@ -756,6 +787,46 @@ mod tests {
         assert_eq!(layout.close_width(3.), 0.);
         assert_eq!(layout.close_width(16.), 16.);
         assert_eq!(layout.title_columns(2, 11.), 0);
+    }
+
+    #[test]
+    fn macos_bottom_fancy_tab_bar_omits_native_button_left_reserve() {
+        use super::{
+            IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle, RenderMetrics,
+        };
+        let mut cfg = config::Config::default_config();
+        cfg.window_decorations =
+            window::WindowDecorations::INTEGRATED_BUTTONS | window::WindowDecorations::RESIZE;
+        cfg.integrated_title_button_style = IntegratedTitleButtonStyle::MacOsNative;
+        cfg.integrated_title_button_alignment = IntegratedTitleButtonAlignment::Right;
+        let metrics = RenderMetrics {
+            descender: wezterm_font::units::PixelLength::new(0.),
+            descender_row: 0,
+            descender_plus_two: 0,
+            underline_height: 1,
+            strike_row: 0,
+            cell_size: window::Size::new(10, 20),
+        };
+
+        cfg.tab_bar_at_bottom = false;
+        let top = super::fancy_tab_metrics_for_platform(&cfg, &metrics, 144., 1000., (0., 0.), 2, false, true);
+        assert_eq!(top.left_padding, 70.);
+        assert_eq!(top.native_button_margin, 40.);
+        assert_eq!(top.left_px, 110.);
+
+        let top_fullscreen =
+            super::fancy_tab_metrics_for_platform(&cfg, &metrics, 144., 1000., (0., 0.), 2, true, true);
+        assert_eq!(top_fullscreen.left_padding, 5.);
+        assert_eq!(top_fullscreen.native_button_margin, 0.);
+        assert_eq!(top_fullscreen.left_px, 5.);
+
+        cfg.tab_bar_at_bottom = true;
+        let bottom =
+            super::fancy_tab_metrics_for_platform(&cfg, &metrics, 144., 1000., (0., 0.), 2, false, true);
+        assert_eq!(bottom.left_padding, 5.);
+        assert_eq!(bottom.native_button_margin, 0.);
+        assert_eq!(bottom.left_px, 5.);
+        assert!(bottom.tab_width(0) > top.tab_width(0));
     }
 
     #[test]

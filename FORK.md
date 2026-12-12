@@ -86,7 +86,7 @@ uniform 模式下 tab 的 hover 判定也改用像素：按同样的份额累计
 
 左右片段共享分隔符处的前景色、背景色和文字属性；后缀中的显式 reset 仍恢复默认样式。没有注册 `format-tab-title` 时直接走内置标题路径，不创建 Lua 配置快照。异步字体回退完成后会同时失效标签/状态栏字形及宽度预算，避免中文或 emoji 标题持续使用旧字形。
 
-`config.integrated_title_button_style = "MacOsNative"` 原本只在 macOS 生效（按钮由系统绘制），现在任何平台都接受该值：macOS 仍由系统绘制，其他平台由 fork 自绘三个圆点（关=红 `#ff5f57`、最小化=黄 `#febc2e`、最大化=绿 `#28c840`），顺序按 `integrated_title_buttons`，位置按 `integrated_title_button_alignment`（默认右侧），悬停时同色相略提亮，并在圆点中央画出 macOS 式的深色符号（最小化 −、最大化 +、关闭 ×，墨色取各自色相的暗色），只看颜色认不出功能时可以悬停确认。符号通过 box model 新增的 `hover_overlay` 绘制：Poly 元素悬停时在同一位置叠画第二个 glyph。圆点直径约为标题字体格高的 0.7 倍（本机约 19px，接近 macOS 的 12pt 圆点），间距为直径的 0.4 倍，三个合计约 95px，仍明显窄于 Windows 字形按钮（每个约 46px，合计约 140px），右侧状态栏因此多出约 45px。fancy 标签栏按实际像素宽度为它们预留空间（`reserved_side_width`），均分 tab 不会压到按钮下面。`window_buttons_at_left` 的「macOS 按钮总在左边」逻辑、以及标签栏最左侧为原生按钮预留的 4 格边距，都只对真正的 macOS 生效；否则 tab 会被无谓地往右推。
+`config.integrated_title_button_style = "MacOsNative"` 原本只在 macOS 生效（按钮由系统绘制），现在任何平台都接受该值：macOS 仍由系统绘制，其他平台由 fork 自绘三个圆点（关=红 `#ff5f57`、最小化=黄 `#febc2e`、最大化=绿 `#28c840`），顺序按 `integrated_title_buttons`，位置按 `integrated_title_button_alignment`（默认右侧），悬停时同色相略提亮，并在圆点中央画出 macOS 式的深色符号（最小化 −、最大化 +、关闭 ×，墨色取各自色相的暗色），只看颜色认不出功能时可以悬停确认。符号通过 box model 新增的 `hover_overlay` 绘制：Poly 元素悬停时在同一位置叠画第二个 glyph。圆点直径约为标题字体格高的 0.7 倍（本机约 19px，接近 macOS 的 12pt 圆点），间距为直径的 0.4 倍，三个合计约 95px，仍明显窄于 Windows 字形按钮（每个约 46px，合计约 140px），右侧状态栏因此多出约 45px。fancy 标签栏按实际像素宽度为它们预留空间（`reserved_side_width`），均分 tab 不会压到按钮下面。`window_buttons_at_left` 的「macOS 按钮总在左边」逻辑、以及标签栏最左侧为原生按钮预留的边距，都只对真正的 macOS 且标签栏在顶部（`tab_bar_at_bottom = false`、非全屏）时生效；非 macOS 或 macOS 底部标签栏不再无谓地把 tab 往右推。
 
 `tab_bar_close_button_on_hover = true` 时，非活动 tab 在悬停时显示关闭按钮，活动 tab 常显。绘制和命中区域都裁剪在标签之内，空间不足时一起隐藏。
 
