@@ -43,8 +43,11 @@
 | gui: activate the source pane from desktop notifications on Linux | 自用 | — | 上游点击 OSC 9 / OSC 777 通知可返回源 pane 并激活 Wayland 窗口后可删 |
 | gui: drag tabs horizontally to reorder within a window | 自用 | — | 上游实现标签栏拖拽排序（[#549](https://github.com/wezterm/wezterm/issues/549)）后可删 |
 | build: watch HEAD, commondir refs and packed-refs in wezterm-version | 自用（可提交上游） | — | 上游修复 `wezterm-version/build.rs` 在 linked worktree / packed-refs 下的 `rerun-if-changed` 后可删 |
+| escape-parser: accept omitted params with ';' in DECSTBM and DECSLRM | 自用（可提交上游） | — | 上游支持 `CSI ; r` / `CSI a ; r` 与 `CSI ; s` / `CSI a ; s` 后可删 |
 
 box model 末字丢失：`compute_element` 只保留放得下的字形，内容框宽度 = 这些字形 advance 从 0 累加的和；`render_element` 再从内容框（平移后的）原点逐个累加同一组 advance，并用严格的 `pos_x + advance > max_x` 截断。两次 f32 累加顺序不同，advance 不是 1/64 整数倍时（彩色 emoji 被缩放进格子，例如 LXGW 缺 `✳` 时回退到 Noto Color Emoji），最后一个字形会超出 1 ulp，被整个丢掉。表现为标签栏标题末字（如 `✳ 服务状态` 显示成 `✳ 服务状`）偶发消失，没有省略号，并随 tab 的 x 坐标变化时有时无。绘制阶段只会拿到测量阶段已接受的格子，所以这条比较只用于防漂移；补丁改为允许 0.5px 余量（`paint_overflows`，单测 `paint_overflow_tests` 用 144 DPI 下 `✳ 服务状态` 量级的 advance 复现了旧比较丢字）。
+
+DECSTBM/DECSLRM 省略参数解析：`charmbracelet/x/ansi` 的 `SetTopBottomMargins(0, 0)`（被 Bubbletea v2 / `ultraviolet` / `agy` 用于在局部滚动优化后重置滚动区）会发出 `CSI ; r`（`\x1b[;r`），在 `vtparse` 中产生单个 `[CsiParam::P(b';')]`；上游 `decstbm` 与 `decslrm` 漏掉了 `[CsiParam::P(b';')]` 和 `[p, CsiParam::P(b';')]` 分支，导致 `\x1b[;r` 被丢弃、滚动区永久卡在旧范围、上方行冻结且后续输出不再进入 scrollback。补丁补齐这两个分支，并让 `decslrm` 的右边界 0 值按 VT510 语义使用最大默认值（与 `decstbm` 一致）。
 
 #4456 的影响：Windows 上 GUI 只把 `gui-sock-<pid>` 这个文件名发布到共享内存，新启动的 `wezterm-gui` 和 `wezterm cli` 按自己的工作目录去解析，于是任务栏、开始菜单、右键菜单每次启动都会新开一个进程（每个进程有几百 MB 的基础开销），在 WezTerm 外运行 `wezterm cli` 也会连不上。
 

@@ -1166,6 +1166,48 @@ fn test_scroll_margins() {
 }
 
 #[test]
+fn test_scroll_margins_reset_with_semicolon() {
+    let mut term = TestTerm::new(4, 1, 10);
+    term.print("a\nb\nc\nd");
+    // Restrict scroll region to rows 2..3 (1-based), then reset with CSI ; r
+    // (as emitted by charmbracelet/x/ansi SetTopBottomMargins(0, 0)).
+    term.print("\x1b[2;3r");
+    assert_eq!(term.get_top_and_bottom_margins(), 1..3);
+
+    term.print("\x1b[;r");
+    assert_eq!(term.get_top_and_bottom_margins(), 0..4);
+
+    // Also test trailing semicolon form CSI top ; r.
+    term.print("\x1b[2;r");
+    assert_eq!(term.get_top_and_bottom_margins(), 1..4);
+
+    term.print("\x1b[;r");
+    assert_eq!(term.get_top_and_bottom_margins(), 0..4);
+
+    // Confirm scrolling after CSI ; r restores scrollback and scrolls row 0.
+    term.cup(0, 3);
+    term.print("\ne");
+    assert_all_contents(&term, file!(), line!(), &["a", "b", "c", "d", "e"]);
+}
+
+#[test]
+fn test_left_right_margins_reset_with_semicolon() {
+    let mut term = TestTerm::new(4, 10, 10);
+    term.print("\x1b[?69h"); // DECLRMM
+    term.print("\x1b[2;8s");
+    assert_eq!(term.get_left_and_right_margins(), 1..8);
+
+    term.print("\x1b[;s");
+    assert_eq!(term.get_left_and_right_margins(), 0..10);
+
+    term.print("\x1b[3;s");
+    assert_eq!(term.get_left_and_right_margins(), 2..10);
+
+    term.print("\x1b[1;0s");
+    assert_eq!(term.get_left_and_right_margins(), 0..10);
+}
+
+#[test]
 fn test_emoji_with_modifier() {
     let waving_hand = "\u{1f44b}";
     let waving_hand_dark_tone = "\u{1f44b}\u{1f3ff}";

@@ -2099,34 +2099,22 @@ impl<'a> CSIParser<'a> {
 
     fn decstbm(&mut self, params: &'a [CsiParam]) -> Result<CSI, ()> {
         match params {
-            [] => Ok(CSI::Cursor(Cursor::SetTopAndBottomMargins {
+            [] | [CsiParam::P(b';')] => Ok(CSI::Cursor(Cursor::SetTopAndBottomMargins {
                 top: OneBased::new(1),
                 bottom: OneBased::new(u32::MAX),
             })),
-            [p] => Ok(self.advance_by(
-                1,
-                params,
-                CSI::Cursor(Cursor::SetTopAndBottomMargins {
-                    top: OneBased::from_esc_param(p)?,
-                    bottom: OneBased::new(u32::MAX),
-                }),
-            )),
-            [a, CsiParam::P(b';'), b] => Ok(self.advance_by(
-                3,
-                params,
-                CSI::Cursor(Cursor::SetTopAndBottomMargins {
-                    top: OneBased::from_esc_param(a)?,
-                    bottom: OneBased::from_esc_param_with_big_default(b)?,
-                }),
-            )),
-            [CsiParam::P(b';'), b] => Ok(self.advance_by(
-                2,
-                params,
-                CSI::Cursor(Cursor::SetTopAndBottomMargins {
-                    top: OneBased::new(1),
-                    bottom: OneBased::from_esc_param_with_big_default(b)?,
-                }),
-            )),
+            [p] | [p, CsiParam::P(b';')] => Ok(CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                top: OneBased::from_esc_param(p)?,
+                bottom: OneBased::new(u32::MAX),
+            })),
+            [a, CsiParam::P(b';'), b] => Ok(CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                top: OneBased::from_esc_param(a)?,
+                bottom: OneBased::from_esc_param_with_big_default(b)?,
+            })),
+            [CsiParam::P(b';'), b] => Ok(CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                top: OneBased::new(1),
+                bottom: OneBased::from_esc_param_with_big_default(b)?,
+            })),
             _ => Err(()),
         }
     }
@@ -2183,30 +2171,22 @@ impl<'a> CSIParser<'a> {
                 // with default parameters!
                 Ok(CSI::Cursor(Cursor::SaveCursor))
             }
-            [p] => Ok(self.advance_by(
-                1,
-                params,
-                CSI::Cursor(Cursor::SetLeftAndRightMargins {
-                    left: OneBased::from_esc_param(p)?,
-                    right: OneBased::new(u32::MAX),
-                }),
-            )),
-            [a, CsiParam::P(b';'), b] => Ok(self.advance_by(
-                3,
-                params,
-                CSI::Cursor(Cursor::SetLeftAndRightMargins {
-                    left: OneBased::from_esc_param(a)?,
-                    right: OneBased::from_esc_param(b)?,
-                }),
-            )),
-            [CsiParam::P(b';'), b] => Ok(self.advance_by(
-                2,
-                params,
-                CSI::Cursor(Cursor::SetLeftAndRightMargins {
-                    left: OneBased::new(1),
-                    right: OneBased::from_esc_param(b)?,
-                }),
-            )),
+            [CsiParam::P(b';')] => Ok(CSI::Cursor(Cursor::SetLeftAndRightMargins {
+                left: OneBased::new(1),
+                right: OneBased::new(u32::MAX),
+            })),
+            [p] | [p, CsiParam::P(b';')] => Ok(CSI::Cursor(Cursor::SetLeftAndRightMargins {
+                left: OneBased::from_esc_param(p)?,
+                right: OneBased::new(u32::MAX),
+            })),
+            [a, CsiParam::P(b';'), b] => Ok(CSI::Cursor(Cursor::SetLeftAndRightMargins {
+                left: OneBased::from_esc_param(a)?,
+                right: OneBased::from_esc_param_with_big_default(b)?,
+            })),
+            [CsiParam::P(b';'), b] => Ok(CSI::Cursor(Cursor::SetLeftAndRightMargins {
+                left: OneBased::new(1),
+                right: OneBased::from_esc_param_with_big_default(b)?,
+            })),
             _ => Err(()),
         }
     }
@@ -3393,5 +3373,106 @@ mod test {
             )))]
         );
         assert_eq!(encode(&res), "\x1b[?63;1;2;4;6;9;15;22c");
+    }
+
+    #[test]
+    fn decstbm_omitted_params() {
+        let reset = vec![CSI::Cursor(Cursor::SetTopAndBottomMargins {
+            top: OneBased::new(1),
+            bottom: OneBased::new(u32::MAX),
+        })];
+        assert_eq!(CSI::parse(&[], false, 'r').collect::<Vec<_>>(), reset);
+        assert_eq!(
+            CSI::parse(&[CsiParam::P(b';')], false, 'r').collect::<Vec<_>>(),
+            reset
+        );
+        assert_eq!(
+            CSI::parse(
+                &[CsiParam::Integer(0), CsiParam::P(b';'), CsiParam::Integer(0)],
+                false,
+                'r'
+            )
+            .collect::<Vec<_>>(),
+            reset
+        );
+        assert_eq!(
+            CSI::parse(&[CsiParam::Integer(5), CsiParam::P(b';')], false, 'r')
+                .collect::<Vec<_>>(),
+            vec![CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                top: OneBased::new(5),
+                bottom: OneBased::new(u32::MAX),
+            })]
+        );
+        assert_eq!(
+            CSI::parse(&[CsiParam::P(b';'), CsiParam::Integer(10)], false, 'r')
+                .collect::<Vec<_>>(),
+            vec![CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                top: OneBased::new(1),
+                bottom: OneBased::new(10),
+            })]
+        );
+        assert_eq!(
+            CSI::parse(&[CsiParam::P(b';'), CsiParam::Integer(0)], false, 'r')
+                .collect::<Vec<_>>(),
+            reset
+        );
+        assert_eq!(
+            CSI::parse(
+                &[CsiParam::Integer(23), CsiParam::P(b';'), CsiParam::Integer(53)],
+                false,
+                'r'
+            )
+            .collect::<Vec<_>>(),
+            vec![CSI::Cursor(Cursor::SetTopAndBottomMargins {
+                top: OneBased::new(23),
+                bottom: OneBased::new(53),
+            })]
+        );
+    }
+
+    #[test]
+    fn decslrm_omitted_params() {
+        let reset = vec![CSI::Cursor(Cursor::SetLeftAndRightMargins {
+            left: OneBased::new(1),
+            right: OneBased::new(u32::MAX),
+        })];
+        assert_eq!(
+            CSI::parse(&[], false, 's').collect::<Vec<_>>(),
+            vec![CSI::Cursor(Cursor::SaveCursor)]
+        );
+        assert_eq!(
+            CSI::parse(&[CsiParam::P(b';')], false, 's').collect::<Vec<_>>(),
+            reset
+        );
+        assert_eq!(
+            CSI::parse(
+                &[CsiParam::Integer(0), CsiParam::P(b';'), CsiParam::Integer(0)],
+                false,
+                's'
+            )
+            .collect::<Vec<_>>(),
+            reset
+        );
+        assert_eq!(
+            CSI::parse(&[CsiParam::Integer(5), CsiParam::P(b';')], false, 's')
+                .collect::<Vec<_>>(),
+            vec![CSI::Cursor(Cursor::SetLeftAndRightMargins {
+                left: OneBased::new(5),
+                right: OneBased::new(u32::MAX),
+            })]
+        );
+        assert_eq!(
+            CSI::parse(&[CsiParam::P(b';'), CsiParam::Integer(10)], false, 's')
+                .collect::<Vec<_>>(),
+            vec![CSI::Cursor(Cursor::SetLeftAndRightMargins {
+                left: OneBased::new(1),
+                right: OneBased::new(10),
+            })]
+        );
+        assert_eq!(
+            CSI::parse(&[CsiParam::P(b';'), CsiParam::Integer(0)], false, 's')
+                .collect::<Vec<_>>(),
+            reset
+        );
     }
 }
