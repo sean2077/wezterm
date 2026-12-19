@@ -1,7 +1,7 @@
 use crate::client::{ClientId, ClientInfo};
 use crate::pane::{CachePolicy, Pane, PaneId};
 use crate::ssh_agent::AgentProxy;
-use crate::tab::{SplitRequest, Tab, TabId};
+use crate::tab::{SplitRequest, Tab, TabId, TabZone};
 use crate::window::{Window, WindowId};
 use anyhow::{anyhow, Context, Error};
 use config::keyassignment::SpawnTabDomain;
@@ -39,6 +39,7 @@ pub mod connui;
 pub mod domain;
 pub mod localpane;
 pub mod pane;
+pub mod pins;
 pub mod renderable;
 pub mod session;
 pub mod ssh;
@@ -106,6 +107,7 @@ static LAST_SUBSCRIBER_ID: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Mux {
     session_operation: smol::lock::Mutex<()>,
+    instance_id: String,
     tabs: RwLock<HashMap<TabId, Arc<Tab>>>,
     panes: RwLock<HashMap<PaneId, Arc<dyn Pane>>>,
     windows: RwLock<HashMap<WindowId, Window>>,
@@ -450,6 +452,7 @@ impl Mux {
 
         Self {
             session_operation: smol::lock::Mutex::new(()),
+            instance_id: crate::pins::generate_unique_id("mux"),
             tabs: RwLock::new(HashMap::new()),
             panes: RwLock::new(HashMap::new()),
             windows: RwLock::new(HashMap::new()),
@@ -868,6 +871,10 @@ impl Mux {
 
         let window = self.windows.write().remove(&window_id);
         if let Some(window) = window {
+            // Snapshot live pinned tabs and release their leases before
+            // tearing down the window's tabs so the next launch restores them.
+            self.release_pins_for_closing_window(window_id, &window);
+
             // Gather all the domains referenced by this window
             let mut domains_of_window = HashSet::new();
             for tab in window.iter_tabs() {
@@ -901,6 +908,64 @@ impl Mux {
     pub fn remove_pane(&self, pane_id: PaneId) {
         self.remove_pane_internal(pane_id);
         self.prune_dead_windows();
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Move `tab_id` into `zone` (Pinned / Normal / Shelved), enforce window
+    /// zone ordering, and keep the persistent pinned-tabs registry in sync.
+    pub fn set_tab_zone(&self, tab_id: TabId, zone: TabZone) -> anyhow::Result<()> {
+        let tab = self
+            .get_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {tab_id} not found"))?;
+        let old_zone = tab.get_zone();
+        if old_zone == zone {
+            return Ok(());
+        }
+        let old_pin_id = tab.get_pin_id();
+        tab.set_zone_raw(zone);
+        if zone == TabZone::Pinned {
+            if old_pin_id.as_deref().unwrap_or("").is_empty() {
+                tab.set_pin_id(Some(crate::pins::generate_unique_id("pin")));
+            }
+        } else {
+            tab.set_pin_id(None);
+        }
+
+        let window_id = self.window_containing_tab(tab_id);
+        if let Some(window_id) = window_id {
+            if let Some(mut window) = self.get_window_mut(window_id) {
+                window.place_tab_in_zone(tab_id, old_zone, zone);
+            }
+        }
+
+        if old_zone == TabZone::Pinned {
+            if let Some(pin_id) = old_pin_id {
+                self.remove_pin_entry(&pin_id);
+            }
+        }
+        if zone == TabZone::Pinned {
+            if let Some(window_id) = window_id {
+                self.sync_pinned_tabs_in_window(window_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicitly close a tab and remove its persistent pin entry when pinned.
+    pub fn unpin_and_remove_tab(&self, tab_id: TabId) -> Option<Arc<Tab>> {
+        if let Some(tab) = self.get_tab(tab_id) {
+            if tab.get_zone() == TabZone::Pinned {
+                if let Some(pin_id) = tab.get_pin_id() {
+                    self.remove_pin_entry(&pin_id);
+                }
+                tab.set_zone_raw(TabZone::Normal);
+                tab.set_pin_id(None);
+            }
+        }
+        self.remove_tab(tab_id)
     }
 
     pub fn remove_tab(&self, tab_id: TabId) -> Option<Arc<Tab>> {

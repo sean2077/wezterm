@@ -6,7 +6,8 @@ use crate::colorease::ColorEase;
 use crate::frontend::{front_end, try_front_end};
 use crate::inputmap::InputMap;
 use crate::overlay::{
-    confirm_close_pane, confirm_close_tab, confirm_close_window, confirm_quit_program, launcher,
+    confirm_close_pane, confirm_close_pinned_tab, confirm_close_tab, confirm_close_window,
+    confirm_quit_program, launcher,
     start_overlay, start_overlay_pane, CopyModeParams, CopyOverlay, LauncherArgs, LauncherFlags,
     QuickSelectOverlay,
 };
@@ -239,6 +240,12 @@ pub struct TabInformation {
     pub tab_title: String,
     /// True when any pane in this tab has agent_state == "waiting[:epoch]".
     pub agent_waiting: bool,
+    /// Logical zone of this tab (Pinned / Normal / Shelved).
+    pub zone: mux::tab::TabZone,
+    /// Stable pin identifier when pinned.
+    pub pin_id: Option<String>,
+    /// Optional persisted color mark metadata ("0".."8").
+    pub color_mark: Option<String>,
 }
 
 impl UserData for TabInformation {
@@ -247,6 +254,15 @@ impl UserData for TabInformation {
         fields.add_field_method_get("tab_index", |_, this| Ok(this.tab_index));
         fields.add_field_method_get("is_active", |_, this| Ok(this.is_active));
         fields.add_field_method_get("is_last_active", |_, this| Ok(this.is_last_active));
+        fields.add_field_method_get("zone", |_, this| Ok(this.zone.as_str().to_string()));
+        fields.add_field_method_get("is_pinned", |_, this| {
+            Ok(this.zone == mux::tab::TabZone::Pinned)
+        });
+        fields.add_field_method_get("is_shelved", |_, this| {
+            Ok(this.zone == mux::tab::TabZone::Shelved)
+        });
+        fields.add_field_method_get("pin_id", |_, this| Ok(this.pin_id.clone()));
+        fields.add_field_method_get("color_mark", |_, this| Ok(this.color_mark.clone()));
         fields.add_field_method_get("active_pane", |_, this| {
             if let Some(pane) = &this.active_pane {
                 Ok(Some(pane.clone()))
@@ -474,6 +490,8 @@ pub struct TermWindow {
     ui_items: Vec<UIItem>,
     dragging: Option<(UIItem, MouseEvent)>,
     tab_drag: Option<TabDragState>,
+    tab_tooltip: render::tab_tooltip::TabTooltipState,
+    pin_sync_generation: u64,
 
     modal: RefCell<Option<Rc<dyn Modal>>>,
 
@@ -570,6 +588,7 @@ impl TermWindow {
             self.window_drag_position = None;
             self.dragging = None;
             self.tab_drag = None;
+            self.dismiss_tab_tooltip();
 
             for state in self.pane_state.borrow_mut().values_mut() {
                 state.mouse_terminal_coords.take();
@@ -824,6 +843,8 @@ impl TermWindow {
             ui_items: vec![],
             dragging: None,
             tab_drag: None,
+            tab_tooltip: render::tab_tooltip::TabTooltipState::default(),
+            pin_sync_generation: 0,
             last_ui_item: None,
             is_click_to_focus_window: false,
             key_table_state: KeyTableState::default(),
@@ -937,6 +958,18 @@ impl TermWindow {
 
         crate::update::start_update_checker();
         front_end().record_known_window(window, mux_window_id);
+
+        if !config.quake.enabled && !mux::pins::skip_pin_restore() {
+            promise::spawn::spawn(async move {
+                if let Err(err) = Mux::get()
+                    .claim_unconsumed_pins_into_window(mux_window_id)
+                    .await
+                {
+                    log::warn!("claim_unconsumed_pins_into_window({mux_window_id}): {err:#}");
+                }
+            })
+            .detach();
+        }
 
         Ok(())
     }
@@ -1250,7 +1283,11 @@ impl TermWindow {
                     alert: Alert::SetUserVar { name, value },
                     pane_id,
                 } => {
+                    let is_agent_var = name.starts_with("agent.");
                     self.emit_user_var_event(pane_id, name, value);
+                    if is_agent_var {
+                        self.schedule_pin_sync();
+                    }
                 }
                 MuxNotification::WindowTitleChanged { .. }
                 | MuxNotification::Alert {
@@ -1263,6 +1300,16 @@ impl TermWindow {
                         | Alert::Progress(_),
                     ..
                 } => {
+                    if matches!(
+                        n,
+                        MuxNotification::Alert {
+                            alert: Alert::CurrentWorkingDirectoryChanged
+                                | Alert::TabTitleChanged(_),
+                            ..
+                        }
+                    ) {
+                        self.schedule_pin_sync();
+                    }
                     self.update_title();
                 }
                 MuxNotification::Alert {
@@ -2447,6 +2494,33 @@ impl TermWindow {
         }
     }
 
+    /// Debounce persistent snapshot updates whenever a pinned tab's cwd, title,
+    /// split layout, or `agent.*` metadata changes.
+    pub(crate) fn schedule_pin_sync(&mut self) {
+        if self.config.quake.enabled {
+            return;
+        }
+        let has_pins = Mux::get()
+            .get_window(self.mux_window_id)
+            .is_some_and(|w| w.pinned_count() > 0);
+        if !has_pins {
+            return;
+        }
+        self.pin_sync_generation = self.pin_sync_generation.wrapping_add(1);
+        let gen = self.pin_sync_generation;
+        if let Some(window) = self.window.clone() {
+            promise::spawn::spawn_into_main_thread(async move {
+                smol::Timer::after(Duration::from_millis(1500)).await;
+                window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                    if tw.pin_sync_generation == gen {
+                        Mux::get().sync_pinned_tabs_in_window(tw.mux_window_id);
+                    }
+                })));
+            })
+            .detach();
+        }
+    }
+
     pub(crate) fn is_tab_drag_active(&self) -> bool {
         self.tab_drag.as_ref().is_some_and(|drag| drag.active)
     }
@@ -2464,6 +2538,12 @@ impl TermWindow {
             "cannot move a tab out of range"
         );
 
+        let moving_zone = window
+            .get_tab_at_idx(from_idx)
+            .map(|t| t.get_zone())
+            .unwrap_or(mux::tab::TabZone::Normal);
+        let to_idx = window.clamp_tab_index_for_zone(moving_zone, to_idx);
+
         if from_idx == to_idx {
             return Ok(());
         }
@@ -2478,6 +2558,9 @@ impl TermWindow {
         }
 
         drop(window);
+        if moving_zone == mux::tab::TabZone::Pinned {
+            self.schedule_pin_sync();
+        }
         self.update_title();
         self.update_scrollbar();
 
@@ -3028,6 +3111,7 @@ impl TermWindow {
 
                 match config.window_close_confirmation {
                     WindowCloseConfirmation::NeverPrompt => {
+                        Mux::get().release_all_pins();
                         let con = Connection::get().expect("call on gui thread");
                         con.terminate_message_loop();
                     }
@@ -3450,6 +3534,22 @@ impl TermWindow {
             None => return,
         };
 
+        let is_last_pane = tab.iter_panes_ignoring_zoom().len() <= 1;
+        if tab.get_zone() == mux::tab::TabZone::Pinned && is_last_pane {
+            let tab_id = tab.tab_id();
+            if confirm {
+                let window = self.window.clone().unwrap();
+                let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
+                    confirm_close_pinned_tab(tab_id, term, mux_window_id, window)
+                });
+                self.assign_overlay(tab_id, overlay);
+                promise::spawn::spawn(future).detach();
+            } else {
+                mux.unpin_and_remove_tab(tab_id);
+            }
+            return;
+        }
+
         let pane_id = pane.pane_id();
         if confirm && !pane.can_close_without_prompting(CloseReason::Pane) {
             let window = self.window.clone().unwrap();
@@ -3478,19 +3578,24 @@ impl TermWindow {
         drop(mux_window);
 
         let tab_id = tab.tab_id();
-        if confirm && !tab.can_close_without_prompting(CloseReason::Tab) {
+        let is_pinned = tab.get_zone() == mux::tab::TabZone::Pinned;
+        if confirm && (is_pinned || !tab.can_close_without_prompting(CloseReason::Tab)) {
             if self.activate_tab(tab_idx as isize).is_err() {
                 return;
             }
 
             let window = self.window.clone().unwrap();
             let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                confirm_close_tab(tab_id, term, mux_window_id, window)
+                if is_pinned {
+                    confirm_close_pinned_tab(tab_id, term, mux_window_id, window)
+                } else {
+                    confirm_close_tab(tab_id, term, mux_window_id, window)
+                }
             });
             self.assign_overlay(tab_id, overlay);
             promise::spawn::spawn(future).detach();
         } else {
-            mux.remove_tab(tab_id);
+            mux.unpin_and_remove_tab(tab_id);
         }
     }
 
@@ -3502,15 +3607,20 @@ impl TermWindow {
         };
         let tab_id = tab.tab_id();
         let mux_window_id = self.mux_window_id;
-        if confirm && !tab.can_close_without_prompting(CloseReason::Tab) {
+        let is_pinned = tab.get_zone() == mux::tab::TabZone::Pinned;
+        if confirm && (is_pinned || !tab.can_close_without_prompting(CloseReason::Tab)) {
             let window = self.window.clone().unwrap();
             let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
-                confirm_close_tab(tab_id, term, mux_window_id, window)
+                if is_pinned {
+                    confirm_close_pinned_tab(tab_id, term, mux_window_id, window)
+                } else {
+                    confirm_close_tab(tab_id, term, mux_window_id, window)
+                }
             });
             self.assign_overlay(tab_id, overlay);
             promise::spawn::spawn(future).detach();
         } else {
-            mux.remove_tab(tab_id);
+            mux.unpin_and_remove_tab(tab_id);
         }
     }
 
@@ -3743,6 +3853,9 @@ impl TermWindow {
                     tab_title: tab.get_title(),
                     active_pane,
                     agent_waiting,
+                    zone: tab.get_zone(),
+                    pin_id: tab.get_pin_id(),
+                    color_mark: tab.get_meta("color_mark"),
                 }
             })
             .collect();

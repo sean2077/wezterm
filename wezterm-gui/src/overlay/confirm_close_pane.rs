@@ -40,7 +40,28 @@ pub fn confirm_close_tab(
     )? {
         promise::spawn::spawn_into_main_thread(async move {
             let mux = Mux::get();
-            mux.remove_tab(tab_id);
+            mux.unpin_and_remove_tab(tab_id);
+        })
+        .detach();
+    }
+    TermWindow::schedule_cancel_overlay(window, tab_id, None);
+
+    Ok(())
+}
+
+pub fn confirm_close_pinned_tab(
+    tab_id: TabId,
+    mut term: TermWizTerminal,
+    _mux_window_id: WindowId,
+    window: ::window::Window,
+) -> anyhow::Result<()> {
+    if confirm::run_confirmation(
+        "📌 Really close and unpin this pinned tab?",
+        &mut term,
+    )? {
+        promise::spawn::spawn_into_main_thread(async move {
+            let mux = Mux::get();
+            mux.unpin_and_remove_tab(tab_id);
         })
         .detach();
     }
@@ -78,6 +99,7 @@ pub fn confirm_quit_program(
     if confirm::run_confirmation("🛑 Really Quit WezTerm?", &mut term)? {
         promise::spawn::spawn_into_main_thread(async move {
             use ::window::{Connection, ConnectionOps};
+            Mux::get().release_all_pins();
             let con = Connection::get().expect("call on gui thread");
             con.terminate_message_loop();
         })

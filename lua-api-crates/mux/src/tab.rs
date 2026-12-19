@@ -46,6 +46,43 @@ impl UserData for MuxTab {
             let tab = this.resolve(&mux)?;
             Ok(tab.set_title(&title))
         });
+        methods.add_method("get_zone", |_, this, _: ()| {
+            let mux = get_mux()?;
+            let tab = this.resolve(&mux)?;
+            Ok(tab.get_zone().as_str().to_string())
+        });
+        methods.add_method("set_zone", |_, this, zone: String| {
+            let mux = get_mux()?;
+            let parsed = mux::tab::TabZone::parse(&zone).ok_or_else(|| {
+                mlua::Error::external(format!(
+                    "invalid tab zone {:?}; expected Pinned, Normal, or Shelved",
+                    zone
+                ))
+            })?;
+            mux.set_tab_zone(this.0, parsed)
+                .map_err(mlua::Error::external)
+        });
+        methods.add_method("get_pin_id", |_, this, _: ()| {
+            let mux = get_mux()?;
+            let tab = this.resolve(&mux)?;
+            Ok(tab.get_pin_id())
+        });
+        methods.add_method("get_meta", |_, this, key: String| {
+            let mux = get_mux()?;
+            let tab = this.resolve(&mux)?;
+            Ok(tab.get_meta(&key))
+        });
+        methods.add_method("set_meta", |_, this, (key, value): (String, Option<String>)| {
+            let mux = get_mux()?;
+            let tab = this.resolve(&mux)?;
+            let changed = tab.set_meta(&key, value);
+            if changed && tab.get_zone() == mux::tab::TabZone::Pinned {
+                if let Some(window_id) = mux.window_containing_tab(this.0) {
+                    mux.sync_pinned_tabs_in_window(window_id);
+                }
+            }
+            Ok(())
+        });
         methods.add_method("active_pane", |_, this, _: ()| {
             let mux = get_mux()?;
             let tab = this.resolve(&mux)?;

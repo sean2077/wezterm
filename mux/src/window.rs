@@ -1,4 +1,5 @@
 use crate::pane::CloseReason;
+use crate::tab::TabZone;
 use crate::{Mux, MuxNotification, Tab, TabId};
 use config::GuiPosition;
 use std::sync::Arc;
@@ -102,6 +103,101 @@ impl Window {
     /// Return true if this window contains no tabs.
     pub fn is_empty(&self) -> bool {
         self.tabs.is_empty()
+    }
+
+    /// Count of tabs currently pinned in this window.
+    pub fn pinned_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.get_zone() == TabZone::Pinned)
+            .count()
+    }
+
+    /// Count of tabs currently shelved in this window.
+    pub fn shelved_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.get_zone() == TabZone::Shelved)
+            .count()
+    }
+
+    /// Half-open `[start, end)` index range for the given zone assuming
+    /// zone order is normalized (`[Pinned][Normal][Shelved]`).
+    pub fn zone_bounds(&self, zone: TabZone) -> (usize, usize) {
+        let p = self.pinned_count();
+        let s = self.shelved_count();
+        let total = self.tabs.len();
+        let normal_end = total.saturating_sub(s).max(p);
+        match zone {
+            TabZone::Pinned => (0, p),
+            TabZone::Normal => (p, normal_end),
+            TabZone::Shelved => (normal_end, total),
+        }
+    }
+
+    /// Clamp a target tab index so reordering stays within `zone`.
+    pub fn clamp_tab_index_for_zone(&self, zone: TabZone, idx: usize) -> usize {
+        let (start, end) = self.zone_bounds(zone);
+        if start >= end {
+            return start.min(self.tabs.len().saturating_sub(1));
+        }
+        idx.clamp(start, end - 1)
+    }
+
+    /// Stable-partition tabs into `[Pinned][Normal][Shelved]` while keeping
+    /// the previously active tab active.
+    pub fn normalize_zone_order(&mut self) {
+        let active_id = self.get_active_tab().map(|tab| tab.tab_id());
+        let mut pinned = Vec::new();
+        let mut normal = Vec::new();
+        let mut shelved = Vec::new();
+        for tab in self.tabs.drain(..) {
+            match tab.get_zone() {
+                TabZone::Pinned => pinned.push(tab),
+                TabZone::Normal => normal.push(tab),
+                TabZone::Shelved => shelved.push(tab),
+            }
+        }
+        self.tabs.extend(pinned);
+        self.tabs.extend(normal);
+        self.tabs.extend(shelved);
+        if let Some(active_id) = active_id {
+            if let Some(idx) = self.get_tab_idx_for_id(active_id) {
+                self.active_tab_idx = idx;
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Move `tab_id` to the canonical entry slot of `target_zone` after its
+    /// zone flag has already been updated.
+    pub fn place_tab_in_zone(&mut self, tab_id: TabId, old_zone: TabZone, target_zone: TabZone) {
+        let Some(cur_idx) = self.get_tab_idx_for_id(tab_id) else {
+            return;
+        };
+        let active_id = self.get_active_tab().map(|tab| tab.tab_id());
+        let tab = self.tabs.remove(cur_idx);
+        let p = self.pinned_count();
+        let s = self.shelved_count();
+        let normal_end = self.tabs.len().saturating_sub(s).max(p);
+        let dest = match (old_zone, target_zone) {
+            // Pinning appends to the right end of the pinned strip (Chrome-like).
+            (_, TabZone::Pinned) => p,
+            // Unpinning lands at the start of Normal, immediately right of pins.
+            (TabZone::Pinned, TabZone::Normal) => p,
+            // Unshelving returns to the right end of Normal, closest to Shelved.
+            (TabZone::Shelved, TabZone::Normal) => normal_end,
+            // Shelving parks at the left edge of Shelved (most recent closest to active).
+            (_, TabZone::Shelved) => normal_end,
+            (TabZone::Normal, TabZone::Normal) => cur_idx.clamp(p, normal_end),
+        };
+        self.tabs.insert(dest.min(self.tabs.len()), tab);
+        if let Some(active_id) = active_id {
+            if let Some(idx) = self.get_tab_idx_for_id(active_id) {
+                self.active_tab_idx = idx;
+            }
+        }
+        self.invalidate();
     }
 
     /// Return number of tabs in this window.

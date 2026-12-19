@@ -597,6 +597,9 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
+        if window_key.key_is_down {
+            self.dismiss_tab_tooltip();
+        }
         if self.is_tab_drag_active()
             && window_key.key_is_down
             && matches!(window_key.key, KeyCode::Char('\u{1b}'))

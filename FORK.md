@@ -44,6 +44,7 @@
 | gui: drag tabs horizontally to reorder within a window | 自用 | — | 上游实现标签栏拖拽排序（[#549](https://github.com/wezterm/wezterm/issues/549)）后可删 |
 | build: watch HEAD, commondir refs and packed-refs in wezterm-version | 自用（可提交上游） | — | 上游修复 `wezterm-version/build.rs` 在 linked worktree / packed-refs 下的 `rerun-if-changed` 后可删 |
 | escape-parser: accept omitted params with ';' in DECSTBM and DECSLRM | 自用（可提交上游） | — | 上游支持 `CSI ; r` / `CSI a ; r` 与 `CSI ; s` / `CSI a ; s` 后可删 |
+| mux/gui: 3-zone pinned/shelved tabs, hover tooltip, and single-instance pin leases | 自用 | — | 上游提供等价的固定/搁置标签分区、悬浮详情卡片与持久租约恢复后可删 |
 
 box model 末字丢失：`compute_element` 只保留放得下的字形，内容框宽度 = 这些字形 advance 从 0 累加的和；`render_element` 再从内容框（平移后的）原点逐个累加同一组 advance，并用严格的 `pos_x + advance > max_x` 截断。两次 f32 累加顺序不同，advance 不是 1/64 整数倍时（彩色 emoji 被缩放进格子，例如 LXGW 缺 `✳` 时回退到 Noto Color Emoji），最后一个字形会超出 1 ulp，被整个丢掉。表现为标签栏标题末字（如 `✳ 服务状态` 显示成 `✳ 服务状`）偶发消失，没有省略号，并随 tab 的 x 坐标变化时有时无。绘制阶段只会拿到测量阶段已接受的格子，所以这条比较只用于防漂移；补丁改为允许 0.5px 余量（`paint_overflows`，单测 `paint_overflow_tests` 用 144 DPI 下 `✳ 服务状态` 量级的 advance 复现了旧比较丢字）。
 
@@ -140,6 +141,14 @@ Agent 集成通过通用 user vars 完成：`agent.name`（如 `agy`）、`agent
 没有本地 spawn 命令的 pane（如 SSH 或 tmux domain）在保存时剪枝并计入 `skipped`。若快照会漏掉所有 pane，保存失败并保留原文件。
 
 保存快照及 `.bak` 使用同目录独占临时文件，写完后原子替换，Unix 权限为 `0600`。备份失败时保留原快照；已有 `.bak` 符号链接只替换链接本身，不写入其目标。主快照路径若为符号链接或非普通文件则拒绝保存。临时文件失败时自动清理。
+
+## 三分区标签栏、悬浮详情卡片与 Pin 持久租约（自用）
+
+- **三分区模型（`mux::TabZone`）**：`mux::Tab` 新增 `zone`（`Pinned` / `Normal` / `Shelved`）、`pin_id` 与通用 `meta`（用于跨重启保存 tab 颜色标记等）；Lua `TabInformation` 暴露 `zone`/`is_pinned`/`is_shelved`/`pin_id`/`color_mark`，`MuxTab` 暴露 `get_zone()`/`set_zone()`/`get_pin_id()`/`get_meta()`/`set_meta()`。窗口内始终维持 `[Pinned][Normal][Shelved]` 分区序：新 tab 仅落入 `Normal` 区（`End` 落在 `Shelved` 之前）；拖拽排序与 `MoveTab` 限制在各自区域内，互不越界。
+- **紧凑布局与分隔线**：`fancy_tab_bar` 为 `Pinned` 与 `Shelved` 按内容实测紧凑宽度并隐藏关闭按钮 `×`，`Normal` 继续等分剩余像素；`+` 按钮位于 `Normal` 与 `Shelved` 之间，无 `Normal` tab 时通过弹性空白将 `Shelved` 推至右侧状态栏左邻；区界绘制 1px 垂直分隔线，像素级 hover 命中与活动门框/等待环全区一致。
+- **悬浮详情卡片（`tab_tooltip.rs`）**：鼠标悬停任意 tab 约 280 ms 后在 `zindex = 80`（正文与标签装饰之上、模态浮层之下）绘制深色边框卡片，已在其他 tab 打开时横向滑动 0 ms 切换，移出/点击/拖拽/按键/失焦立即关闭。内容通过 Lua 同步事件 `format-tab-tooltip(tab, tabs, panes, config)` 定制，底部标签栏向上弹出、顶部向下弹出并自动水平钳位。另新增 `tab-bar-tab-click` 事件供右键菜单定制。
+- **单实例 Pin 持久租约（`mux/src/pins.rs`）**：固定标签持久化在 `<DATA_DIR>/pinned-tabs.json`（可用 `WEZTERM_PINNED_TABS_PATH` 覆盖测试；原子写 + `0600` + `.bak` + 跨平台 `File::lock()` 并发锁），复用 `session.rs` 的 `TabState` 保存完整分屏树、cwd、标题、元数据及 `agent.*`（含实时 `agent.model`/`agent.effort`/`agent.restore_argv`）。新开主窗口（Quake 实例与 `WEZTERM_SKIP_PIN_RESTORE` / 一次性 `<DATA_DIR>/skip-pin-restore` 哨兵跳过）认领全部未消费条目（`lease` 为空或持有 PID 不再是活着的 WezTerm 进程）并以 1.5s 错峰恢复到最左 `Pinned` 区，保持初始普通 tab 聚焦；同进程多开窗口不重复消费。窗口关闭或 `QuitApplication` 先做终态快照并释放租约（保留 Pin）；显式取消 Pin 或确认关闭单个 Pinned tab（专属提示“📌 Really close and unpin this pinned tab?”）才从清单删除。
+- **Codex 恢复与实时 Model/Effort 回填**：`session.rs` 同步扩展 `codex` 前台进程存活检查与 `agent.model`/`agent.model_id`/`agent.effort` 恢复回填（覆盖 `agy` 与 `codex`），`restore-workspace` 保留三分区并接管对应 Pin 租约。
 
 ## 日常维护入口
 

@@ -241,10 +241,12 @@ pub(crate) fn add_pane_as_tab(
     let index = mux
         .get_window(window)
         .map(|window| {
-            tab_insert_index(
+            tab_insert_index_zoned(
                 configuration().new_tab_position,
                 window.count_tabs(),
                 window.get_active_tab_idx(),
+                window.pinned_count(),
+                window.shelved_count(),
             )
         })
         .unwrap_or(None);
@@ -259,20 +261,50 @@ pub(crate) fn add_pane_as_tab(
     Ok(tab)
 }
 
-/// Where a newly spawned tab should be inserted in the window's tab bar.
+/// Where a newly spawned Normal tab should be inserted in the window's tab bar.
 ///
-/// `None` means append at the end. `AfterCurrent` inserts immediately after
-/// the active tab; an empty window has no active tab, so it appends.
+/// New normal tabs always stay inside the Normal zone `[pinned..total - shelved]`:
+/// - `End` inserts at the end of Normal (immediately before Shelved tabs).
+/// - `AfterCurrent` inserts immediately after the active tab when it is Normal,
+///   at the start of Normal when active is Pinned, and at the end of Normal when
+///   active is Shelved.
+fn tab_insert_index_zoned(
+    position: config::NewTabPosition,
+    tab_count: usize,
+    active_tab_idx: usize,
+    pinned_count: usize,
+    shelved_count: usize,
+) -> Option<usize> {
+    let normal_start = pinned_count.min(tab_count);
+    let normal_end = tab_count.saturating_sub(shelved_count).max(normal_start);
+    match position {
+        config::NewTabPosition::End => {
+            if shelved_count > 0 {
+                Some(normal_end)
+            } else {
+                None
+            }
+        }
+        config::NewTabPosition::AfterCurrent if tab_count > 0 => {
+            if active_tab_idx < normal_start {
+                Some(normal_start)
+            } else if active_tab_idx >= normal_end {
+                Some(normal_end)
+            } else {
+                Some((active_tab_idx + 1).min(normal_end))
+            }
+        }
+        config::NewTabPosition::AfterCurrent => None,
+    }
+}
+
+#[cfg(test)]
 fn tab_insert_index(
     position: config::NewTabPosition,
     tab_count: usize,
     active_tab_idx: usize,
 ) -> Option<usize> {
-    match position {
-        config::NewTabPosition::End => None,
-        config::NewTabPosition::AfterCurrent if tab_count > 0 => Some(active_tab_idx + 1),
-        config::NewTabPosition::AfterCurrent => None,
-    }
+    tab_insert_index_zoned(position, tab_count, active_tab_idx, 0, 0)
 }
 
 pub struct LocalDomain {
@@ -869,7 +901,7 @@ impl Domain for LocalDomain {
 
 #[cfg(test)]
 mod tests {
-    use super::tab_insert_index;
+    use super::{tab_insert_index, tab_insert_index_zoned};
     use config::NewTabPosition;
 
     #[test]
@@ -884,5 +916,15 @@ mod tests {
             tab_insert_index(NewTabPosition::AfterCurrent, 3, 2),
             Some(3)
         );
+    }
+
+    #[test]
+    fn new_tab_stays_inside_normal_zone_between_pinned_and_shelved() {
+        // 2 pinned [0,1], 2 normal [2,3], 2 shelved [4,5] -> normal range [2..4]
+        assert_eq!(tab_insert_index_zoned(NewTabPosition::End, 6, 2, 2, 2), Some(4));
+        assert_eq!(tab_insert_index_zoned(NewTabPosition::AfterCurrent, 6, 0, 2, 2), Some(2));
+        assert_eq!(tab_insert_index_zoned(NewTabPosition::AfterCurrent, 6, 2, 2, 2), Some(3));
+        assert_eq!(tab_insert_index_zoned(NewTabPosition::AfterCurrent, 6, 3, 2, 2), Some(4));
+        assert_eq!(tab_insert_index_zoned(NewTabPosition::AfterCurrent, 6, 5, 2, 2), Some(4));
     }
 }

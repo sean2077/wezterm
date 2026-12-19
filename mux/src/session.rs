@@ -25,7 +25,8 @@
 use crate::domain::SplitSource;
 use crate::localpane::LocalPane;
 use crate::pane::{CachePolicy, Pane, PaneId};
-use crate::tab::{SplitDirection, SplitRequest, SplitSize, TabLayoutNode};
+use crate::tab::{SplitDirection, SplitRequest, SplitSize, Tab, TabLayoutNode, TabZone};
+use crate::window::WindowId;
 use crate::Mux;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
@@ -46,6 +47,9 @@ pub const AGENT_SHUTDOWN: &str = "agent.shutdown";
 pub const AGENT_NAME: &str = "agent.name";
 const AGENT_SESSION_ID: &str = "agent.session_id";
 const AGENT_TITLE: &str = "agent.title";
+pub const AGENT_MODEL: &str = "agent.model";
+pub const AGENT_MODEL_ID: &str = "agent.model_id";
+pub const AGENT_EFFORT: &str = "agent.effort";
 const SESSION_VERSION: u32 = 3;
 const HOST_DOMAIN: &str = "local";
 const MAX_RESTORE_DIAGNOSTICS: usize = 16;
@@ -54,10 +58,10 @@ const MAX_RESTORE_DIAGNOSTICS: usize = 16;
 /// filename has 1-second resolution and no PID) from clobbering the same log
 /// file, contending on its SQLite search index, and lockstepping periodic
 /// background API polls.
-const AGENT_RESTORE_STAGGER: Duration = Duration::from_millis(1500);
+pub(crate) const AGENT_RESTORE_STAGGER: Duration = Duration::from_millis(1500);
 /// Upper bound on total stagger delay in one `restore_workspace` call so
 /// large workspaces stay safely below the default 60s mux client read timeout.
-const MAX_AGENT_RESTORE_STAGGER_TOTAL: Duration = Duration::from_secs(30);
+pub(crate) const MAX_AGENT_RESTORE_STAGGER_TOTAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SpawnInfo {
@@ -122,6 +126,15 @@ pub struct TabState {
     /// Whether the active pane was zoomed when saved.
     #[serde(default, skip_serializing_if = "is_false")]
     pub zoomed: bool,
+    /// Logical tab bar zone (Pinned / Normal / Shelved).
+    #[serde(default, skip_serializing_if = "TabZone::is_normal")]
+    pub zone: TabZone,
+    /// Stable pin identifier when `zone == TabZone::Pinned`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_id: Option<String>,
+    /// Optional tab metadata (for example tab color mark).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -378,6 +391,36 @@ mod tests {
     }
 
     #[test]
+    fn codex_foreground_activity_and_model_effort_reseed() {
+        let codex = Some("codex".to_string());
+        assert!(agent_foreground_active(codex.as_ref(), Some("codex")));
+        assert!(agent_foreground_active(codex.as_ref(), Some("codex.exe")));
+        assert!(agent_foreground_active(codex.as_ref(), None));
+        assert!(!agent_foreground_active(codex.as_ref(), Some("zsh")));
+        assert!(!agent_foreground_active(codex.as_ref(), Some("bash")));
+
+        let codex_pane = pane_with_vars(
+            &["zsh", "-i"],
+            &[
+                (AGENT_NAME, "codex"),
+                (AGENT_SESSION_ID, "01a2-thread"),
+                (AGENT_SHUTDOWN, "1"),
+                (AGENT_RESTORE_ARGV, r#"["codex","resume","01a2-thread"]"#),
+                (AGENT_MODEL, "gpt-6.3-astra"),
+                (AGENT_MODEL_ID, "gpt-6.3-astra"),
+                (AGENT_EFFORT, "max"),
+                (AGENT_TITLE, "Codex Task"),
+                ("agent_state", "waiting:123"),
+            ],
+        );
+        let reseeded = restored_agent_user_vars(&codex_pane, true);
+        assert!(reseeded.contains(&(AGENT_MODEL, "gpt-6.3-astra")));
+        assert!(reseeded.contains(&(AGENT_EFFORT, "max")));
+        assert!(reseeded.contains(&(AGENT_TITLE, "Codex Task")));
+        assert!(!reseeded.iter().any(|(k, _)| *k == "agent_state"));
+    }
+
+    #[test]
     fn restored_agent_user_vars_reseed_agy_metadata_only() {
         let agy = pane_with_vars(
             &["zsh", "-i"],
@@ -470,6 +513,9 @@ mod tests {
                     layout: None,
                     active_pane: 0,
                     zoomed: false,
+                    zone: TabZone::Normal,
+                    pin_id: None,
+                    meta: BTreeMap::new(),
                 }],
             }],
         };
@@ -655,8 +701,8 @@ fn path_string(url: &url::Url) -> Option<String> {
         })
 }
 
-fn write_json(path: &Path, state: &SessionState) -> Result<()> {
-    let data = serde_json::to_vec_pretty(state).context("serializing workspace")?;
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, state: &T, label: &str) -> Result<()> {
+    let data = serde_json::to_vec_pretty(state).with_context(|| format!("serializing {label}"))?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -669,19 +715,21 @@ fn write_json(path: &Path, state: &SessionState) -> Result<()> {
     // Unix); snapshots can contain credentials in argv, env and user vars.
     let mut temp = tempfile::NamedTempFile::new_in(parent).with_context(|| {
         format!(
-            "creating a workspace temporary file in {}",
+            "creating a {label} temporary file in {}",
             parent.display()
         )
     })?;
     temp.write_all(&data)
-        .context("writing the workspace temporary file")?;
-    temp.as_file().sync_all().context("syncing workspace")?;
+        .with_context(|| format!("writing the {label} temporary file"))?;
+    temp.as_file()
+        .sync_all()
+        .with_context(|| format!("syncing {label}"))?;
 
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             anyhow::ensure!(
                 metadata.file_type().is_file(),
-                "workspace destination {} is not a regular file",
+                "{label} destination {} is not a regular file",
                 path.display()
             );
             let mut options = std::fs::OpenOptions::new();
@@ -693,32 +741,36 @@ fn write_json(path: &Path, state: &SessionState) -> Result<()> {
             }
             let mut previous = options
                 .open(path)
-                .with_context(|| format!("opening prior workspace {}", path.display()))?;
+                .with_context(|| format!("opening prior {label} {}", path.display()))?;
             let mut backup_path = path.as_os_str().to_os_string();
             backup_path.push(".bak");
             let backup_path = PathBuf::from(backup_path);
             let mut backup = tempfile::NamedTempFile::new_in(parent)
-                .context("creating the workspace backup temporary file")?;
+                .with_context(|| format!("creating the {label} backup temporary file"))?;
             std::io::copy(&mut previous, &mut backup)
                 .with_context(|| format!("backing up {}", path.display()))?;
             backup
                 .as_file()
                 .sync_all()
-                .context("syncing workspace backup")?;
+                .with_context(|| format!("syncing {label} backup"))?;
             // Never follow an existing backup symlink or truncate the previous
             // backup in place. If backup creation fails, keep the live snapshot.
             backup
                 .persist(&backup_path)
                 .map_err(|err| err.error)
-                .with_context(|| format!("replacing workspace backup {}", backup_path.display()))?;
+                .with_context(|| format!("replacing {label} backup {}", backup_path.display()))?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err).with_context(|| format!("checking {}", path.display())),
     }
     temp.persist(path)
         .map_err(|err| err.error)
-        .with_context(|| format!("replacing workspace {}", path.display()))?;
+        .with_context(|| format!("replacing {label} {}", path.display()))?;
     Ok(())
+}
+
+fn write_json(path: &Path, state: &SessionState) -> Result<()> {
+    write_json_atomic(path, state, "workspace")
 }
 
 #[cfg(test)]
@@ -938,7 +990,7 @@ fn strip_self_update_old_suffix(name: &str) -> Option<&str> {
     None
 }
 
-fn is_agy_executable(name: &str) -> bool {
+fn is_named_agent_executable(expected: &str, name: &str) -> bool {
     let base = name.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(name);
     let mut normalized = base.to_ascii_lowercase();
     if let Some(prefix) = normalized.strip_suffix("(deleted)") {
@@ -955,18 +1007,27 @@ fn is_agy_executable(name: &str) -> bool {
         if let Some(no_exe) = stem.strip_suffix(".exe") {
             stem = no_exe;
         }
-        return stem == "agy";
+        return stem == expected;
     }
-    normalized == "agy"
+    normalized == expected
+}
+
+fn is_agy_executable(name: &str) -> bool {
+    is_named_agent_executable("agy", name)
+}
+
+fn is_codex_executable(name: &str) -> bool {
+    is_named_agent_executable("codex", name)
 }
 
 /// Unknown foreground information keeps the old behaviour (target the pane),
 /// so a platform that cannot report the process never drops a live session.
 fn agent_foreground_active(name: Option<&String>, foreground: Option<&str>) -> bool {
-    if name.map(String::as_str) != Some("agy") {
-        return true;
+    match name.map(String::as_str) {
+        Some("agy") => foreground.is_none_or(is_agy_executable),
+        Some("codex") => foreground.is_none_or(is_codex_executable),
+        _ => true,
     }
-    foreground.is_none_or(is_agy_executable)
 }
 
 fn shutdown_identity(pane: &Arc<dyn Pane>) -> Option<(Option<String>, Option<String>)> {
@@ -977,7 +1038,7 @@ fn shutdown_identity(pane: &Arc<dyn Pane>) -> Option<(Option<String>, Option<Str
     if !truthy(vars.get(AGENT_SHUTDOWN)) {
         return None;
     }
-    if vars.get(AGENT_NAME).map(String::as_str) == Some("agy") {
+    if matches!(vars.get(AGENT_NAME).map(String::as_str), Some("agy" | "codex")) {
         let foreground = pane.get_foreground_process_name(CachePolicy::FetchImmediate);
         if !agent_foreground_active(vars.get(AGENT_NAME), foreground.as_deref()) {
             return None;
@@ -1080,7 +1141,7 @@ fn skip_domain_fixup(pane: &PaneState, command: Option<&RestoreCommand>) -> bool
 
 /// Space out consecutive `agent.restore_argv` spawns without delaying plain
 /// shell panes or letting a very large workspace exceed the client read timeout.
-struct AgentRestoreStagger {
+pub(crate) struct AgentRestoreStagger {
     interval: Duration,
     max_total: Duration,
     total_slept: Duration,
@@ -1088,7 +1149,7 @@ struct AgentRestoreStagger {
 }
 
 impl AgentRestoreStagger {
-    fn new(interval: Duration, max_total: Duration) -> Self {
+    pub(crate) fn new(interval: Duration, max_total: Duration) -> Self {
         Self {
             interval,
             max_total,
@@ -1097,7 +1158,7 @@ impl AgentRestoreStagger {
         }
     }
 
-    fn next_delay(&mut self, used_restore_argv: bool, now: Instant) -> Option<Duration> {
+    pub(crate) fn next_delay(&mut self, used_restore_argv: bool, now: Instant) -> Option<Duration> {
         if !used_restore_argv {
             return None;
         }
@@ -1115,22 +1176,20 @@ impl AgentRestoreStagger {
         Some(wait)
     }
 
-    fn record_spawn(&mut self, used_restore_argv: bool, now: Instant) {
+    pub(crate) fn record_spawn(&mut self, used_restore_argv: bool, now: Instant) {
         if used_restore_argv {
             self.last_spawn = Some(now);
         }
     }
 }
 
-/// `agy --conversation <id>` does not fire a `SessionStart` hook until the
-/// user sends a prompt (via `PreInvocation`), so without re-seeding its saved
-/// `agent.*` metadata a freshly restored pane loses its tab title, graceful
-/// shutdown marker, and session restore command on any save/restart before
-/// its first turn. Re-seeding is safe for `agy` because `save-workspace` and
-/// `close-agent-sessions` both verify that the pane's foreground process is
-/// still `agy`. Claude Code fires `SessionStart` on launch and drops to an
-/// interactive shell on failure (with no foreground-process guard), so its
-/// vars stay unpublished until its own hook runs.
+/// Re-seed saved `agent.*` metadata for `agy` and `codex` on restore so tab
+/// titles, tooltips (model/effort), graceful shutdown markers, and subsequent
+/// snapshots work immediately before the first turn. Re-seeding is safe for
+/// both because `save-workspace` and `close-agent-sessions` verify the pane's
+/// foreground process is still active. Claude Code fires `SessionStart` on
+/// launch and drops to an interactive shell on failure, so its vars stay
+/// unpublished until its own hook runs.
 fn restored_agent_user_vars<'a>(
     pane: &'a PaneState,
     used_restore_argv: bool,
@@ -1138,7 +1197,10 @@ fn restored_agent_user_vars<'a>(
     if !used_restore_argv {
         return Vec::new();
     }
-    if pane.user_vars.get(AGENT_NAME).map(String::as_str) != Some("agy") {
+    if !matches!(
+        pane.user_vars.get(AGENT_NAME).map(String::as_str),
+        Some("agy" | "codex")
+    ) {
         return Vec::new();
     }
     // Publish `agent.session_id` before `agent.title` so Lua's
@@ -1150,6 +1212,9 @@ fn restored_agent_user_vars<'a>(
         AGENT_SESSION_ID,
         AGENT_SHUTDOWN,
         AGENT_RESTORE_ARGV,
+        AGENT_MODEL,
+        AGENT_MODEL_ID,
+        AGENT_EFFORT,
         AGENT_TITLE,
     ]
     .iter()
@@ -1217,6 +1282,9 @@ fn pane_state(pane: &Arc<dyn Pane>) -> Option<PaneState> {
             AGENT_SHUTDOWN,
             AGENT_RESTORE_ARGV,
             AGENT_RESUME_ARGS,
+            AGENT_MODEL,
+            AGENT_MODEL_ID,
+            AGENT_EFFORT,
             AGENT_TITLE,
         ] {
             user_vars.remove(key);
@@ -1493,6 +1561,155 @@ fn nonempty_cwd(pane: &PaneState) -> Option<String> {
     pane.cwd.clone().filter(|cwd| !cwd.is_empty())
 }
 
+/// Build a serializable `TabState` for one tab, returning `None` if no pane in
+/// the tab has a local spawn command.
+pub(crate) fn snapshot_tab_state(tab: &Arc<Tab>, skipped: &mut usize) -> Option<TabState> {
+    let title = tab.get_title();
+    let root = tab.layout_node()?;
+    let active_pane = tab.get_active_pane()?;
+    let zoomed_pane = tab.get_zoomed_pane();
+    // The topological index is what active/zoom positions refer to; the saved
+    // preorder indices are recomputed after pruning.
+    let positioned = tab.iter_panes_ignoring_zoom();
+    let index_of: HashMap<PaneId, usize> = positioned
+        .iter()
+        .map(|pane| (pane.pane.pane_id(), pane.index))
+        .collect();
+    let mut pane_slots: Vec<Option<PaneState>> = Vec::new();
+    let raw = layout_to_state(&root, &index_of, &mut pane_slots, skipped);
+    let pruned = prune_layout(&raw, &|index| {
+        pane_slots.get(index).is_some_and(|slot| slot.is_some())
+    })?;
+    let mut mapping = HashMap::new();
+    let mut panes = Vec::new();
+    let layout = compact_layout(&pruned, &pane_slots, &mut mapping, &mut panes);
+    let layout = match layout {
+        LayoutNode::Leaf(_) => None,
+        other => Some(other),
+    };
+    let zoomed_index = zoomed_pane
+        .as_ref()
+        .and_then(|pane| index_of.get(&pane.pane_id()).copied());
+    let active_index = zoomed_index.or_else(|| index_of.get(&active_pane.pane_id()).copied());
+    let (active_pane, zoomed) = match zoomed_index.and_then(|index| mapping.get(&index)) {
+        // Zoom shows the zoomed pane; make it the active pane.
+        Some(index) => (*index, true),
+        None => (
+            active_index
+                .and_then(|index| mapping.get(&index))
+                .copied()
+                .unwrap_or(0),
+            false,
+        ),
+    };
+    Some(TabState {
+        title,
+        pane: None,
+        panes,
+        layout,
+        active_pane,
+        zoomed,
+        zone: tab.get_zone(),
+        pin_id: tab.get_pin_id(),
+        meta: tab.copy_meta(),
+    })
+}
+
+pub(crate) struct RestoredTabOutcome {
+    pub tab: Arc<Tab>,
+    pub window_id: WindowId,
+    pub panes: usize,
+    pub failed_panes: usize,
+    pub errors: Vec<String>,
+    pub complete: bool,
+}
+
+pub(crate) async fn restore_tab_into_window(
+    mux: &Mux,
+    saved_tab: &TabState,
+    target_window: Option<WindowId>,
+    workspace: &str,
+    stagger: &mut AgentRestoreStagger,
+) -> Result<RestoredTabOutcome> {
+    let root_leaf = saved_tab.layout.as_ref().map_or(0, first_leaf);
+    let root_state = saved_tab
+        .panes
+        .get(root_leaf)
+        .ok_or_else(|| anyhow!("missing root pane {root_leaf}"))?;
+    let command = command_for(root_state);
+    let used_restore_argv = command.as_ref().is_some_and(|cmd| cmd.used_restore_argv);
+    let skip_fixup = skip_domain_fixup(root_state, command.as_ref());
+    let spawn_info = restored_spawn_info(root_state, command.as_ref());
+    if let Some(delay) = stagger.next_delay(used_restore_argv, Instant::now()) {
+        smol::Timer::after(delay).await;
+    }
+    let size = config::configuration().initial_size(0, None);
+    let (tab, pane, window_id) = mux
+        .spawn_tab_for_restore(
+            target_window,
+            spawn_domain(root_state),
+            command.map(|cmd| cmd.command),
+            nonempty_cwd(root_state),
+            size,
+            workspace.to_string(),
+            skip_fixup,
+        )
+        .await
+        .with_context(|| format!("root pane {root_leaf}"))?;
+    stagger.record_spawn(used_restore_argv, Instant::now());
+    tab.set_title(&saved_tab.title);
+    tab.set_zone_raw(saved_tab.zone);
+    tab.set_pin_id(saved_tab.pin_id.clone());
+    if !saved_tab.meta.is_empty() {
+        tab.replace_meta(saved_tab.meta.clone());
+    }
+    if spawn_info.is_some() {
+        pane.set_spawn_info(spawn_info);
+    }
+    apply_restored_agent_user_vars(mux, &pane, root_state, used_restore_argv);
+    let mut leaf_pane_ids = vec![None; saved_tab.panes.len()];
+    leaf_pane_ids[root_leaf] = Some(pane.pane_id());
+    let mut split_errors = Vec::new();
+    if let Some(layout) = &saved_tab.layout {
+        build_layout_node(
+            mux,
+            &saved_tab.panes,
+            layout,
+            pane,
+            &mut leaf_pane_ids,
+            &mut split_errors,
+            stagger,
+        )
+        .await;
+    }
+    let pane_count = leaf_pane_ids.iter().flatten().count();
+    let missing = saved_tab.panes.len().saturating_sub(pane_count);
+    let complete = missing == 0 && split_errors.is_empty();
+    let target_pane = leaf_pane_ids
+        .get(saved_tab.active_pane)
+        .copied()
+        .flatten()
+        .or_else(|| leaf_pane_ids.iter().copied().flatten().next());
+    if let Some(position) = tab
+        .iter_panes_ignoring_zoom()
+        .iter()
+        .position(|positioned| Some(positioned.pane.pane_id()) == target_pane)
+    {
+        tab.set_active_idx(position);
+    }
+    if saved_tab.zoomed && tab.get_zoomed_pane().is_none() {
+        tab.toggle_zoom();
+    }
+    Ok(RestoredTabOutcome {
+        tab,
+        window_id,
+        panes: pane_count,
+        failed_panes: missing,
+        errors: split_errors,
+        complete,
+    })
+}
+
 impl Mux {
     pub async fn save_workspace(&self, path: &Path) -> Result<SaveSummary> {
         let _operation = self.session_operation.lock().await;
@@ -1510,66 +1727,17 @@ impl Mux {
             let mut tabs = Vec::new();
             let mut saved_active_tab = None;
             for (tab_idx, tab) in window.iter_tabs().enumerate() {
-                let title = tab.get_title();
-                let Some(root) = tab.layout_node() else {
-                    continue;
-                };
-                let Some(active_pane) = tab.get_active_pane() else {
-                    continue;
-                };
-                let zoomed_pane = tab.get_zoomed_pane();
-                // The topological index is what active/zoom positions refer
-                // to; the saved preorder indices are recomputed after pruning.
-                let positioned = tab.iter_panes_ignoring_zoom();
-                let index_of: HashMap<PaneId, usize> = positioned
-                    .iter()
-                    .map(|pane| (pane.pane.pane_id(), pane.index))
-                    .collect();
-                let mut pane_slots: Vec<Option<PaneState>> = Vec::new();
-                let raw = layout_to_state(&root, &index_of, &mut pane_slots, &mut skipped);
-                let Some(pruned) = prune_layout(&raw, &|index| {
-                    pane_slots.get(index).is_some_and(|slot| slot.is_some())
-                }) else {
+                let Some(tab_state) = snapshot_tab_state(tab, &mut skipped) else {
                     log::warn!(
-                        "save workspace: skipping tab {title:?}; no pane has a local spawn command"
+                        "save workspace: skipping tab {:?}; no pane has a local spawn command",
+                        tab.get_title()
                     );
                     continue;
-                };
-                let mut mapping = HashMap::new();
-                let mut panes = Vec::new();
-                let layout = compact_layout(&pruned, &pane_slots, &mut mapping, &mut panes);
-                let layout = match layout {
-                    LayoutNode::Leaf(_) => None,
-                    other => Some(other),
-                };
-                let zoomed_index = zoomed_pane
-                    .as_ref()
-                    .and_then(|pane| index_of.get(&pane.pane_id()).copied());
-                let active_index =
-                    zoomed_index.or_else(|| index_of.get(&active_pane.pane_id()).copied());
-                let (active_pane, zoomed) = match zoomed_index.and_then(|index| mapping.get(&index))
-                {
-                    // Zoom shows the zoomed pane; make it the active pane.
-                    Some(index) => (*index, true),
-                    None => (
-                        active_index
-                            .and_then(|index| mapping.get(&index))
-                            .copied()
-                            .unwrap_or(0),
-                        false,
-                    ),
                 };
                 if tab_idx == active_tab_idx {
                     saved_active_tab = Some(tabs.len());
                 }
-                tabs.push(TabState {
-                    title,
-                    pane: None,
-                    panes,
-                    layout,
-                    active_pane,
-                    zoomed,
-                });
+                tabs.push(tab_state);
             }
             if tabs.is_empty() {
                 continue;
@@ -1665,103 +1833,43 @@ impl Mux {
                 summary.report(format!("window {window_index} has no tabs"));
             }
             for (tab_index, saved_tab) in saved_window.tabs.iter().enumerate() {
-                let root_leaf = saved_tab.layout.as_ref().map_or(0, first_leaf);
-                let Some(root_state) = saved_tab.panes.get(root_leaf) else {
-                    summary.failed += 1;
-                    summary.failed_panes += saved_tab.panes.len().max(1);
-                    complete = false;
-                    summary.report(format!(
-                        "window {window_index} tab {tab_index}: missing root pane {root_leaf}"
-                    ));
-                    continue;
-                };
-                let command = command_for(root_state);
-                let used_restore_argv = command.as_ref().is_some_and(|cmd| cmd.used_restore_argv);
-                let skip_fixup = skip_domain_fixup(root_state, command.as_ref());
-                let spawn_info = restored_spawn_info(root_state, command.as_ref());
-                if let Some(delay) = agent_stagger.next_delay(used_restore_argv, Instant::now()) {
-                    smol::Timer::after(delay).await;
-                }
-                let size = config::configuration().initial_size(0, None);
-                let result = self
-                    .spawn_tab_for_restore(
-                        current_window,
-                        spawn_domain(root_state),
-                        command.map(|cmd| cmd.command),
-                        nonempty_cwd(root_state),
-                        size,
-                        workspace.to_string(),
-                        skip_fixup,
-                    )
-                    .await;
-                let (tab, pane, window_id) = match result {
-                    Ok(result) => {
-                        agent_stagger.record_spawn(used_restore_argv, Instant::now());
-                        result
-                    }
+                let outcome = match restore_tab_into_window(
+                    self,
+                    saved_tab,
+                    current_window,
+                    workspace,
+                    &mut agent_stagger,
+                )
+                .await
+                {
+                    Ok(outcome) => outcome,
                     Err(err) => {
                         summary.failed += 1;
-                        summary.failed_panes += saved_tab.panes.len();
+                        summary.failed_panes += saved_tab.panes.len().max(1);
                         complete = false;
-                        summary.report(format!(
-                            "window {window_index} tab {tab_index}: root pane {root_leaf}: {err:#}"
-                        ));
+                        summary.report(format!("window {window_index} tab {tab_index}: {err:#}"));
                         continue;
                     }
                 };
-                tab.set_title(&saved_tab.title);
-                if spawn_info.is_some() {
-                    pane.set_spawn_info(spawn_info);
-                }
-                apply_restored_agent_user_vars(self, &pane, root_state, used_restore_argv);
-                let mut leaf_pane_ids = vec![None; saved_tab.panes.len()];
-                leaf_pane_ids[root_leaf] = Some(pane.pane_id());
-                let mut split_errors = Vec::new();
-                if let Some(layout) = &saved_tab.layout {
-                    build_layout_node(
-                        self,
-                        &saved_tab.panes,
-                        layout,
-                        pane,
-                        &mut leaf_pane_ids,
-                        &mut split_errors,
-                        &mut agent_stagger,
-                    )
-                    .await;
-                }
-                let pane_count = leaf_pane_ids.iter().flatten().count();
-                let missing = saved_tab.panes.len() - pane_count;
-                if missing > 0 || !split_errors.is_empty() {
-                    summary.failed_panes += missing;
+                if !outcome.complete {
+                    summary.failed_panes += outcome.failed_panes;
                     complete = false;
-                    if split_errors.is_empty() {
-                        summary.report(format!("window {window_index} tab {tab_index}: layout omitted {missing} pane(s)"));
+                    if outcome.errors.is_empty() {
+                        summary.report(format!(
+                            "window {window_index} tab {tab_index}: layout omitted {} pane(s)",
+                            outcome.failed_panes
+                        ));
                     }
-                    for error in split_errors {
+                    for error in outcome.errors {
                         summary.report(format!("window {window_index} tab {tab_index}: {error}"));
                     }
-                    if missing == 0 {
+                    if outcome.failed_panes == 0 {
                         summary.failed += 1;
                     }
                 }
-                let target_pane = leaf_pane_ids
-                    .get(saved_tab.active_pane)
-                    .copied()
-                    .flatten()
-                    .or_else(|| leaf_pane_ids.iter().copied().flatten().next());
-                if let Some(position) = tab
-                    .iter_panes_ignoring_zoom()
-                    .iter()
-                    .position(|positioned| Some(positioned.pane.pane_id()) == target_pane)
-                {
-                    tab.set_active_idx(position);
-                }
-                if saved_tab.zoomed && tab.get_zoomed_pane().is_none() {
-                    tab.toggle_zoom();
-                }
-                current_window = Some(window_id);
-                restored_tabs.push((tab_index, tab.tab_id()));
-                window_panes += pane_count;
+                current_window = Some(outcome.window_id);
+                restored_tabs.push((tab_index, outcome.tab.tab_id()));
+                window_panes += outcome.panes;
             }
 
             let Some(window_id) = current_window else {
@@ -1796,6 +1904,8 @@ impl Mux {
                     summary.report(format!("kept original tabs in window {window_id} because its restore was incomplete"));
                     continue;
                 }
+                // Release any pin leases held by replaced tabs before removing them.
+                self.release_pins_for_tab_ids(window_id, old_tabs);
                 // Tabs may have been moved while a domain callback was pending.
                 // Replace only tabs still belonging to the original window.
                 for &tab_id in old_tabs {
@@ -1809,6 +1919,10 @@ impl Mux {
                 replacement_workspace = Some(workspace);
                 summary.replaced = true;
             }
+            if let Some(mut window) = self.get_window_mut(window_id) {
+                window.normalize_zone_order();
+            }
+            self.adopt_restored_pin_leases(window_id);
             if let Some((_, tab_id)) = restored_tabs
                 .iter()
                 .find(|(index, _)| *index == saved_window.active_tab)

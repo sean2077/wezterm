@@ -4,6 +4,7 @@ use crate::utilsprites::RenderMetrics;
 use config::{ConfigHandle, DimensionContext, TabBarColors};
 use finl_unicode::grapheme_clusters::Graphemes;
 use mlua::{FromLua, IntoLua};
+use mux::tab::TabZone;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use termwiz::cell::{unicode_column_width, Cell, CellAttributes};
@@ -16,10 +17,20 @@ use termwiz_funcs::{format_as_escapes, FormatColor, FormatItem};
 use wezterm_term::{Line, Progress};
 use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabBarZoneLayout {
+    pub pinned_gap_px: f32,
+    pub shelved_gap_px: f32,
+    pub shelved_spacer_px: f32,
+    pub pinned_divider_x: Option<f32>,
+    pub shelved_divider_x: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabBarState {
     line: Line,
     items: Vec<TabEntry>,
+    zone_layout: TabBarZoneLayout,
     /// When a tab shows the built-in indeterminate progress spinner, the instant
     /// at which the tab bar should be rebuilt to advance to the next frame;
     /// None when no spinner is visible.
@@ -46,6 +57,11 @@ pub struct TabEntry {
     /// The tab's accent color, declared by format-tab-title with U+001D.
     /// Colors the separator and door when this tab is active.
     pub accent: Option<SrgbaTuple>,
+    /// Logical tab bar zone (Pinned / Normal / Shelved).
+    pub zone: TabZone,
+    /// Pre-computed fancy tab width in pixels (compact for Pinned/Shelved,
+    /// uniform share of remaining space for Normal).
+    pub allocated_width_px: Option<f32>,
     x: usize,
     width: usize,
 }
@@ -519,6 +535,7 @@ pub(crate) struct FancyTabMetrics {
     pub left_padding: f32,
     pub native_button_margin: f32,
     pub show_new_tab: bool,
+    pub new_tab_px: f32,
 }
 
 impl FancyTabMetrics {
@@ -564,6 +581,176 @@ impl FancyTabMetrics {
     fn title_columns(&self, index: usize, suffix_px: f32) -> usize {
         let content = self.content_width(self.tab_width(index));
         ((content - self.close_width(content) - suffix_px).max(0.) / self.cell_px).floor() as usize
+    }
+
+    fn title_columns_for_width(&self, tab_width: f32, compact: bool, suffix_px: f32) -> usize {
+        let content = self.content_width(tab_width);
+        let close = if compact {
+            0.
+        } else {
+            self.close_width(content)
+        };
+        ((content - close - suffix_px).max(0.) / self.cell_px).floor() as usize
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ZonedTabPlan {
+    widths: Vec<f32>,
+    starts: Vec<f32>,
+    zone_layout: TabBarZoneLayout,
+}
+
+/// Compute per-tab pixel widths and start coordinates across the 3 zones:
+/// `[Pinned (compact)] | [Normal (uniform fill)] [+] | [Shelved (compact)]`.
+///
+/// When there are no Pinned or Shelved tabs, widths and coordinates match the
+/// legacy uniform allocation bit-for-bit.
+fn compute_zoned_tab_layout(
+    fancy: &FancyTabMetrics,
+    zones: &[TabZone],
+    compact_content_px: &[Option<f32>],
+) -> ZonedTabPlan {
+    let n = zones.len();
+    if n == 0 {
+        return ZonedTabPlan {
+            widths: vec![],
+            starts: vec![],
+            zone_layout: TabBarZoneLayout::default(),
+        };
+    }
+
+    let pinned_n = zones.iter().filter(|&&z| z == TabZone::Pinned).count();
+    let normal_n = zones.iter().filter(|&&z| z == TabZone::Normal).count();
+    let shelved_n = zones.iter().filter(|&&z| z == TabZone::Shelved).count();
+
+    if pinned_n == 0 && shelved_n == 0 {
+        let widths = (0..n).map(|i| fancy.tab_width(i)).collect();
+        let starts = (0..n).map(|i| fancy.tab_start(i)).collect();
+        return ZonedTabPlan {
+            widths,
+            starts,
+            zone_layout: TabBarZoneLayout::default(),
+        };
+    }
+
+    let pad_px = (fancy.cell_px * 0.5).floor();
+    let chrome_px = 2. * (fancy.border_px + pad_px);
+    let min_compact_px = (3. * fancy.cell_px + chrome_px).ceil();
+    let max_compact_px = (16. * fancy.cell_px + chrome_px).ceil().max(min_compact_px);
+    let zone_gap_px = (fancy.cell_px * 0.85).round().max(6.);
+
+    let pinned_gap = if pinned_n > 0 && (normal_n > 0 || fancy.show_new_tab || shelved_n > 0) {
+        zone_gap_px
+    } else {
+        0.
+    };
+    let shelved_gap = if shelved_n > 0 { zone_gap_px } else { 0. };
+
+    let mut raw_compact = vec![0.0_f32; n];
+    let mut raw_compact_sum = 0.0_f32;
+    for i in 0..n {
+        if zones[i].is_compact() {
+            let content = compact_content_px
+                .get(i)
+                .copied()
+                .flatten()
+                .unwrap_or(6. * fancy.cell_px);
+            // Small safety margin (+2px) prevents subpixel clipping of emoji/CJK prefixes.
+            let w = (content + chrome_px + 2.)
+                .ceil()
+                .clamp(min_compact_px, max_compact_px);
+            raw_compact[i] = w;
+            raw_compact_sum += w;
+        }
+    }
+
+    let total_budget = fancy.tab_pixels as f32;
+    let gaps_sum = pinned_gap + shelved_gap;
+    let avail = (total_budget - gaps_sum).max(0.);
+    let compact_cap = if normal_n > 0 { avail * 0.65 } else { avail };
+    let scale = if raw_compact_sum > compact_cap && raw_compact_sum > 0. {
+        compact_cap / raw_compact_sum
+    } else {
+        1.0
+    };
+
+    let mut widths = vec![0.0_f32; n];
+    let mut final_compact_sum = 0.0_f32;
+    for i in 0..n {
+        if zones[i].is_compact() {
+            let w = (raw_compact[i] * scale).floor().max(1.);
+            widths[i] = w;
+            final_compact_sum += w;
+        }
+    }
+
+    let remaining = (avail - final_compact_sum).max(0.);
+    let shelved_spacer = if normal_n > 0 {
+        let rem_int = remaining.floor() as usize;
+        let base = rem_int / normal_n;
+        let rem_extra = rem_int % normal_n;
+        let mut normal_seen = 0usize;
+        for i in 0..n {
+            if zones[i] == TabZone::Normal {
+                let extra = usize::from(normal_seen < rem_extra);
+                widths[i] = (base + extra) as f32;
+                normal_seen += 1;
+            }
+        }
+        0.0
+    } else if shelved_n > 0 {
+        remaining.floor()
+    } else {
+        0.0
+    };
+
+    let mut starts = vec![0.0_f32; n];
+    let mut cursor = fancy.left_px;
+    let mut pinned_divider_x = None;
+    let mut shelved_divider_x = None;
+
+    for i in 0..n {
+        if zones[i] == TabZone::Pinned {
+            starts[i] = cursor;
+            cursor += widths[i];
+        }
+    }
+    if pinned_gap > 0. {
+        pinned_divider_x = Some(cursor + (pinned_gap * 0.5).floor());
+        cursor += pinned_gap;
+    }
+    for i in 0..n {
+        if zones[i] == TabZone::Normal {
+            starts[i] = cursor;
+            cursor += widths[i];
+        }
+    }
+    if fancy.show_new_tab {
+        cursor += fancy.new_tab_px;
+    }
+    if shelved_n > 0 {
+        cursor += shelved_spacer;
+        shelved_divider_x = Some(cursor + (shelved_gap * 0.5).floor());
+        cursor += shelved_gap;
+        for i in 0..n {
+            if zones[i] == TabZone::Shelved {
+                starts[i] = cursor;
+                cursor += widths[i];
+            }
+        }
+    }
+
+    ZonedTabPlan {
+        widths,
+        starts,
+        zone_layout: TabBarZoneLayout {
+            pinned_gap_px: pinned_gap,
+            shelved_gap_px: shelved_gap,
+            shelved_spacer_px: shelved_spacer,
+            pinned_divider_x,
+            shelved_divider_x,
+        },
     }
 }
 
@@ -675,6 +862,7 @@ fn fancy_tab_metrics_for_platform(
         left_padding,
         native_button_margin,
         show_new_tab,
+        new_tab_px: new_tab_width,
     }
 }
 
@@ -778,6 +966,7 @@ mod tests {
             left_padding: 4.,
             native_button_margin: 0.,
             show_new_tab: true,
+            new_tab_px: 20.,
         };
         assert_eq!(layout.tab_width(0), 13.);
         assert_eq!(layout.tab_start(1), 30.);
@@ -851,6 +1040,9 @@ mod tests {
             window_id: 0,
             tab_title: String::new(),
             agent_waiting: false,
+            zone: super::TabZone::Normal,
+            pin_id: None,
+            color_mark: None,
         }
     }
 
@@ -981,6 +1173,70 @@ mod tests {
         ]);
         assert_eq!(accent, None);
     }
+
+    #[test]
+    fn zoned_layout_compacts_pinned_and_shelved_and_uniforms_normal() {
+        let fancy = super::FancyTabMetrics {
+            tab_pixels: 1000,
+            tab_count: 5,
+            cell_px: 10.,
+            border_px: 1.,
+            close_px: 16.,
+            left_px: 10.,
+            left_status_px: 0.,
+            right_status_px: 100.,
+            left_padding: 5.,
+            native_button_margin: 0.,
+            show_new_tab: true,
+            new_tab_px: 26.,
+        };
+        let zones = [
+            super::TabZone::Pinned,
+            super::TabZone::Normal,
+            super::TabZone::Normal,
+            super::TabZone::Shelved,
+            super::TabZone::Shelved,
+        ];
+        let compact = [Some(60.), None, None, Some(50.), Some(55.)];
+        let plan = super::compute_zoned_tab_layout(&fancy, &zones, &compact);
+        // Pinned + Shelved get exact compact widths (content + 12px chrome + 2px margin).
+        assert_eq!(plan.widths[0], 74.);
+        assert_eq!(plan.widths[3], 64.);
+        assert_eq!(plan.widths[4], 69.);
+        // Both normal tabs evenly share the remainder.
+        assert!((plan.widths[1] - plan.widths[2]).abs() <= 1.0);
+        assert!(plan.widths[1] > 350.);
+        assert_eq!(plan.zone_layout.shelved_spacer_px, 0.);
+        assert!(plan.zone_layout.pinned_divider_x.is_some());
+        assert!(plan.zone_layout.shelved_divider_x.is_some());
+        // Starts are strictly increasing and account for + button before shelved.
+        assert_eq!(plan.starts[0], 10.);
+        assert!(plan.starts[1] > plan.starts[0] + plan.widths[0]);
+        assert!(plan.starts[3] > plan.starts[2] + plan.widths[2] + fancy.new_tab_px);
+    }
+
+    #[test]
+    fn zoned_layout_pushes_shelved_right_when_no_normal_tabs_exist() {
+        let fancy = super::FancyTabMetrics {
+            tab_pixels: 800,
+            tab_count: 2,
+            cell_px: 10.,
+            border_px: 1.,
+            close_px: 16.,
+            left_px: 10.,
+            left_status_px: 0.,
+            right_status_px: 100.,
+            left_padding: 5.,
+            native_button_margin: 0.,
+            show_new_tab: true,
+            new_tab_px: 26.,
+        };
+        let zones = [super::TabZone::Pinned, super::TabZone::Shelved];
+        let compact = [Some(60.), Some(60.)];
+        let plan = super::compute_zoned_tab_layout(&fancy, &zones, &compact);
+        assert!(plan.zone_layout.shelved_spacer_px > 500.);
+        assert!(plan.starts[1] > 600.);
+    }
 }
 
 impl TabBarState {
@@ -993,9 +1249,12 @@ impl TabBarState {
                 right_title: None,
                 agent_waiting: false,
                 accent: None,
+                zone: TabZone::Normal,
+                allocated_width_px: None,
                 x: 1,
                 width: 1,
             }],
+            zone_layout: TabBarZoneLayout::default(),
             next_progress_frame_due: None,
         }
     }
@@ -1006,6 +1265,10 @@ impl TabBarState {
 
     pub fn items(&self) -> &[TabEntry] {
         &self.items
+    }
+
+    pub fn zone_layout(&self) -> &TabBarZoneLayout {
+        &self.zone_layout
     }
 
     pub fn next_progress_frame_due(&self) -> Option<Instant> {
@@ -1094,6 +1357,8 @@ impl TabBarState {
                 right_title: None,
                 agent_waiting: false,
                 accent: None,
+                zone: TabZone::Normal,
+                allocated_width_px: None,
                 x: *x,
                 width,
             });
@@ -1202,7 +1467,13 @@ impl TabBarState {
 
         let mut active_tab_no = 0;
         let number_of_tabs = tab_info.len();
-        let first_pass_max = |index| {
+        let first_pass_max = |index: usize| {
+            if tab_info
+                .get(index)
+                .is_some_and(|t| t.zone.is_compact())
+            {
+                return 16;
+            }
             fancy_tab.map_or(config.tab_max_width, |fancy| {
                 fancy.title_columns(index, 0.).max(1)
             })
@@ -1221,6 +1492,28 @@ impl TabBarState {
         } else {
             vec![]
         };
+
+        let zoned_plan = fancy_tab.map(|fancy| {
+            let zones: Vec<TabZone> = tab_info.iter().map(|t| t.zone).collect();
+            let compact_content_px: Vec<Option<f32>> = tab_titles
+                .iter()
+                .enumerate()
+                .map(|(idx, tt)| {
+                    if !zones[idx].is_compact() {
+                        return None;
+                    }
+                    let esc = format_as_escapes(tt.items.clone()).ok()?;
+                    let measured_line = parse_status_text(&esc, CellAttributes::default());
+                    Some(measure_suffix(&measured_line))
+                })
+                .collect();
+            compute_zoned_tab_layout(fancy, &zones, &compact_content_px)
+        });
+        let zone_layout = zoned_plan
+            .as_ref()
+            .map(|p| p.zone_layout.clone())
+            .unwrap_or_default();
+
         let titles_len: usize = tab_titles.iter().map(|s| s.len).sum();
 
         let available_cells =
@@ -1276,6 +1569,8 @@ impl TabBarState {
                 right_title: None,
                 agent_waiting: false,
                 accent: None,
+                zone: TabZone::Normal,
+                allocated_width_px: None,
                 x,
                 width: left_status_line.len(),
             });
@@ -1283,45 +1578,100 @@ impl TabBarState {
             line.append_line(left_status_line, SEQ_ZERO);
         }
 
+        let first_shelved_idx = tab_info
+            .iter()
+            .position(|t| t.zone == TabZone::Shelved);
+        let mut new_tab_emitted = false;
+        let emit_new_tab_button = |x: &mut usize,
+                                   line: &mut Line,
+                                   items: &mut Vec<TabEntry>| {
+            if !config.show_new_tab_button_in_tab_bar {
+                return;
+            }
+            let hover = is_tab_hover(mouse_x, *x, new_tab_hover.len());
+            let new_tab_button = if hover { &new_tab_hover } else { &new_tab };
+            let button_start = *x;
+            let width = new_tab_button.len();
+            line.append_line(new_tab_button.clone(), SEQ_ZERO);
+            items.push(TabEntry {
+                item: TabBarItem::NewTabButton,
+                title: new_tab_button.clone(),
+                right_title: None,
+                agent_waiting: false,
+                accent: None,
+                zone: TabZone::Normal,
+                allocated_width_px: None,
+                x: button_start,
+                width,
+            });
+            *x += width;
+        };
+
         for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
+            if !new_tab_emitted && first_shelved_idx == Some(tab_idx) {
+                emit_new_tab_button(&mut x, &mut line, &mut items);
+                new_tab_emitted = true;
+            }
+            let zone = tab_info[tab_idx].zone;
+            let compact = zone.is_compact();
+            let allocated_width_px = zoned_plan
+                .as_ref()
+                .and_then(|plan| plan.widths.get(tab_idx).copied());
             let tab_width_max = if config.use_fancy_tab_bar {
-                first_pass_max(tab_idx)
+                match (fancy_tab, allocated_width_px) {
+                    (Some(fancy), Some(w)) => fancy.title_columns_for_width(w, compact, 0.).max(1),
+                    _ => first_pass_max(tab_idx),
+                }
             } else {
                 retro_tab_width_max
             };
             let tab_title_len = tab_title.len.min(tab_width_max);
             let active = tab_idx == active_tab_no;
             let hover = !active
-                && match fancy_tab {
-                    Some(fancy) if config.tab_bar_uniform_width => {
-                        let start = fancy.tab_start(tab_idx);
-                        mouse_px.is_some_and(|mouse| {
-                            mouse >= start && mouse < start + fancy.tab_width(tab_idx)
-                        })
+                && match (fancy_tab, zoned_plan.as_ref()) {
+                    (Some(_), Some(plan)) if config.tab_bar_uniform_width => {
+                        let start = plan.starts[tab_idx];
+                        let width = plan.widths[tab_idx];
+                        mouse_px.is_some_and(|mouse| mouse >= start && mouse < start + width)
                     }
                     _ => is_tab_hover(mouse_x, x, tab_title_len),
                 };
 
             // Keep the fixed title prefix, suffix and close button inside the
             // same pixel allocation used by layout.
-            let (second_pass_max, line_cap) = match fancy_tab {
-                Some(fancy) => {
-                    let suffix_px = tab_title
-                        .right
-                        .as_ref()
-                        .map(&measure_suffix)
-                        .unwrap_or_default();
+            let (second_pass_max, line_cap) = match (fancy_tab, allocated_width_px) {
+                (Some(fancy), Some(w)) => {
+                    let suffix_px = if compact {
+                        0.
+                    } else {
+                        tab_title
+                            .right
+                            .as_ref()
+                            .map(&measure_suffix)
+                            .unwrap_or_default()
+                    };
                     let prefix_px = tab_title
                         .left
                         .as_ref()
                         .map(&measure_suffix)
                         .unwrap_or_default();
-                    (
-                        fancy.title_columns(tab_idx, suffix_px + prefix_px).max(1),
-                        fancy.title_columns(tab_idx, suffix_px),
-                    )
+                    let cap = if compact {
+                        // Compact tabs already measured their full prefix width; keep
+                        // an upper cap that never clips wide emoji glyphs.
+                        16.max(fancy.title_columns_for_width(w, true, 0.) + 2)
+                    } else {
+                        fancy.title_columns_for_width(w, false, suffix_px)
+                    };
+                    let budget = if compact {
+                        16
+                    } else {
+                        fancy
+                            .title_columns_for_width(w, false, suffix_px + prefix_px)
+                            .max(1)
+                    };
+                    (budget, cap)
                 }
-                None => (tab_title_len, tab_width_max),
+                _ => (tab_title_len, tab_width_max),
             };
             let tab_title = if callback.is_some() {
                 compute_tab_title(&tab_info[tab_idx], config, callback, hover, second_pass_max)
@@ -1361,9 +1711,11 @@ impl TabBarState {
             items.push(TabEntry {
                 item: TabBarItem::Tab { tab_idx, active },
                 title,
-                right_title: tab_title.right.clone(),
+                right_title: if compact { None } else { tab_title.right.clone() },
                 agent_waiting: tab_info[tab_idx].agent_waiting,
                 accent: tab_title.accent,
+                zone,
+                allocated_width_px,
                 x: tab_start_idx,
                 width,
             });
@@ -1372,28 +1724,9 @@ impl TabBarState {
             x += width;
         }
 
-        // New tab button
-        if config.show_new_tab_button_in_tab_bar {
-            let hover = is_tab_hover(mouse_x, x, new_tab_hover.len());
-
-            let new_tab_button = if hover { &new_tab_hover } else { &new_tab };
-
-            let button_start = x;
-            let width = new_tab_button.len();
-
-            line.append_line(new_tab_button.clone(), SEQ_ZERO);
-
-            items.push(TabEntry {
-                item: TabBarItem::NewTabButton,
-                title: new_tab_button.clone(),
-                right_title: None,
-                agent_waiting: false,
-                accent: None,
-                x: button_start,
-                width,
-            });
-
-            x += width;
+        // New tab button (if no shelved tabs preceded it)
+        if !new_tab_emitted {
+            emit_new_tab_button(&mut x, &mut line, &mut items);
         }
 
         // Reserve place for integrated title buttons
@@ -1454,6 +1787,8 @@ impl TabBarState {
             right_title: None,
             agent_waiting: false,
             accent: None,
+            zone: TabZone::Normal,
+            allocated_width_px: None,
             x,
             width: status_space_available,
         });
@@ -1478,6 +1813,7 @@ impl TabBarState {
         Self {
             line,
             items,
+            zone_layout,
             next_progress_frame_due: has_indeterminate_progress.then(next_spinner_frame_due),
         }
     }

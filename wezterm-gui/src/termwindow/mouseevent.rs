@@ -122,12 +122,17 @@ impl super::TermWindow {
 
     fn enter_ui_item(&mut self, item: &UIItem) {
         match item.item_type {
-            UIItemType::TabBar(_) => {}
-            UIItemType::CloseTab(_)
+            UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })
+            | UIItemType::CloseTab(tab_idx) => {
+                self.hover_tab_for_tooltip(tab_idx);
+            }
+            UIItemType::TabBar(_)
             | UIItemType::AboveScrollThumb
             | UIItemType::BelowScrollThumb
             | UIItemType::ScrollThumb
-            | UIItemType::Split(_) => {}
+            | UIItemType::Split(_) => {
+                self.dismiss_tab_tooltip();
+            }
         }
     }
 
@@ -318,6 +323,7 @@ impl super::TermWindow {
             self.current_mouse_capture,
             None | Some(MouseCapture::TerminalPane(_))
         ) {
+            self.dismiss_tab_tooltip();
             self.mouse_event_terminal(
                 pane,
                 ClickPosition {
@@ -339,6 +345,7 @@ impl super::TermWindow {
 
     pub fn mouse_leave_impl(&mut self, context: &dyn WindowOps) {
         self.current_mouse_event = None;
+        self.dismiss_tab_tooltip();
         if self.tab_drag.is_some() && !self.current_mouse_buttons.contains(&MousePress::Left) {
             self.finish_tab_drag(context);
         }
@@ -405,6 +412,13 @@ impl super::TermWindow {
             return;
         };
         if drag.active {
+            let mux = Mux::get();
+            if mux
+                .get_tab(drag.tab_id)
+                .is_some_and(|tab| tab.get_zone() == mux::tab::TabZone::Pinned)
+            {
+                mux.sync_pinned_tabs_in_window(self.mux_window_id);
+            }
             self.last_ui_item = None;
             context.set_cursor(Some(CursorIcon::Default));
             self.update_title_post_status();
@@ -471,24 +485,30 @@ impl super::TermWindow {
             (drag.tab_id, drag.grab_offset_x, just_activated)
         };
 
-        let cur_idx = {
+        let drag_zone_info = {
             let mux = Mux::get();
-            let idx = match mux.get_window(self.mux_window_id) {
-                Some(window) if window.count_tabs() > 1 => window.get_tab_idx_for_id(tab_id),
-                _ => None,
-            };
-            idx
+            mux.get_window(self.mux_window_id).and_then(|window| {
+                if window.count_tabs() <= 1 {
+                    return None;
+                }
+                let idx = window.get_tab_idx_for_id(tab_id)?;
+                let zone = window.get_tab_at_idx(idx)?.get_zone();
+                let (start, end) = window.zone_bounds(zone);
+                Some((idx, start, end))
+            })
         };
-        let Some(cur_idx) = cur_idx else {
+        let Some((cur_idx, zone_start, zone_end)) = drag_zone_info else {
             self.finish_tab_drag(context);
             return;
         };
 
         if just_activated {
+            self.dismiss_tab_tooltip();
             self.update_title_post_status();
         }
 
-        let slots = self.tab_slots_for_drag();
+        let mut slots = self.tab_slots_for_drag();
+        slots.retain(|slot| slot.tab_idx >= zone_start && slot.tab_idx < zone_end);
         if let Some(cur_pos) = slots.iter().position(|slot| slot.tab_idx == cur_idx) {
             if let Some(visual_min) = tab_drag_visual_min(&slots, cur_pos, current_x, grab_offset_x)
             {
@@ -706,6 +726,58 @@ impl super::TermWindow {
         .detach();
     }
 
+    fn do_tab_bar_tab_click(&mut self, tab_idx: usize, button: MousePress) {
+        let pane = match self.get_active_pane_or_overlay() {
+            Some(pane) => pane,
+            None => return,
+        };
+        let tab_id = {
+            let mux = Mux::get();
+            mux.get_window(self.mux_window_id)
+                .and_then(|w| w.get_tab_at_idx(tab_idx).map(|t| t.tab_id()))
+        };
+        let Some(tab_id) = tab_id else {
+            return;
+        };
+
+        async fn dispatch_tab_click(
+            lua: Option<Rc<mlua::Lua>>,
+            window: GuiWin,
+            pane: MuxPane,
+            tab_id: mux::tab::TabId,
+            tab_idx: usize,
+            button: MousePress,
+        ) -> anyhow::Result<()> {
+            let default_action = match lua {
+                Some(lua) => {
+                    let args =
+                        lua.pack_multi((window.clone(), pane, tab_id, tab_idx, format!("{button:?}")))?;
+                    config::lua::emit_event(&lua, ("tab-bar-tab-click".to_string(), args))
+                        .await
+                        .map_err(|e| {
+                            log::error!("while processing tab-bar-tab-click event: {:#}", e);
+                            e
+                        })?
+                }
+                None => true,
+            };
+            if default_action && button == MousePress::Right {
+                window.window.notify(TermWindowNotif::PerformAssignment {
+                    pane_id: pane.0,
+                    assignment: KeyAssignment::ShowTabNavigator,
+                    tx: None,
+                });
+            }
+            Ok(())
+        }
+        let window = GuiWin::new(self);
+        let pane = MuxPane(pane.pane_id());
+        promise::spawn::spawn(config::with_lua_config_on_main_thread(move |lua| {
+            dispatch_tab_click(lua, window, pane, tab_id, tab_idx, button)
+        }))
+        .detach();
+    }
+
     pub fn mouse_event_tab_bar(
         &mut self,
         item: TabBarItem,
@@ -714,7 +786,9 @@ impl super::TermWindow {
         context: &dyn WindowOps,
     ) {
         match event.kind {
-            WMEK::Press(MousePress::Left) => match item {
+            WMEK::Press(MousePress::Left) => {
+                self.dismiss_tab_tooltip();
+                match item {
                 TabBarItem::Tab { tab_idx, .. } => {
                     let tab_slot = if self.config.use_fancy_tab_bar {
                         self.fancy_tab_bar.as_ref().and_then(|computed| {
@@ -799,36 +873,45 @@ impl super::TermWindow {
                         }
                     }
                 }
-            },
-            WMEK::Press(MousePress::Middle) => match item {
-                TabBarItem::Tab { tab_idx, .. } => {
-                    self.close_specific_tab(tab_idx, true);
                 }
-                TabBarItem::NewTabButton { .. } => {
-                    self.do_new_tab_button_click(MousePress::Middle);
+            }
+            WMEK::Press(MousePress::Middle) => {
+                self.dismiss_tab_tooltip();
+                match item {
+                    TabBarItem::Tab { tab_idx, .. } => {
+                        self.close_specific_tab(tab_idx, true);
+                    }
+                    TabBarItem::NewTabButton { .. } => {
+                        self.do_new_tab_button_click(MousePress::Middle);
+                    }
+                    TabBarItem::None
+                    | TabBarItem::LeftStatus
+                    | TabBarItem::RightStatus
+                    | TabBarItem::WindowButton(_) => {}
                 }
-                TabBarItem::None
-                | TabBarItem::LeftStatus
-                | TabBarItem::RightStatus
-                | TabBarItem::WindowButton(_) => {}
-            },
-            WMEK::Press(MousePress::Right) => match item {
-                TabBarItem::Tab { .. } => {
-                    self.show_tab_navigator();
+            }
+            WMEK::Press(MousePress::Right) => {
+                self.dismiss_tab_tooltip();
+                match item {
+                    TabBarItem::Tab { tab_idx, .. } => {
+                        self.do_tab_bar_tab_click(tab_idx, MousePress::Right);
+                    }
+                    TabBarItem::NewTabButton { .. } => {
+                        self.do_new_tab_button_click(MousePress::Right);
+                    }
+                    TabBarItem::None
+                    | TabBarItem::LeftStatus
+                    | TabBarItem::RightStatus
+                    | TabBarItem::WindowButton(_) => {}
                 }
-                TabBarItem::NewTabButton { .. } => {
-                    self.do_new_tab_button_click(MousePress::Right);
-                }
-                TabBarItem::None
-                | TabBarItem::LeftStatus
-                | TabBarItem::RightStatus
-                | TabBarItem::WindowButton(_) => {}
-            },
+            }
             WMEK::Move => match item {
                 TabBarItem::None | TabBarItem::LeftStatus | TabBarItem::RightStatus => {
+                    self.dismiss_tab_tooltip();
                     context.set_window_drag_position(event.screen_coords);
                 }
                 TabBarItem::WindowButton(window::IntegratedTitleButton::Maximize) => {
+                    self.dismiss_tab_tooltip();
                     let item = self.last_ui_item.clone().unwrap();
                     let bounds: ::window::ScreenRect = euclid::rect(
                         item.x as isize - (event.coords.x as isize - event.screen_coords.x),
@@ -838,11 +921,15 @@ impl super::TermWindow {
                     );
                     context.set_maximize_button_position(bounds);
                 }
-                TabBarItem::WindowButton(_)
-                | TabBarItem::Tab { .. }
-                | TabBarItem::NewTabButton { .. } => {}
+                TabBarItem::Tab { tab_idx, .. } => {
+                    self.hover_tab_for_tooltip(tab_idx);
+                }
+                TabBarItem::WindowButton(_) | TabBarItem::NewTabButton { .. } => {
+                    self.dismiss_tab_tooltip();
+                }
             },
             WMEK::VertScrollLines(n) => {
+                self.dismiss_tab_tooltip();
                 if self.config.mouse_wheel_scrolls_tabs {
                     self.activate_tab_relative(if n < 1 { 1 } else { -1 }, true)
                         .ok();

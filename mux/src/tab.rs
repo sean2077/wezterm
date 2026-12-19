@@ -8,7 +8,7 @@ use config::keyassignment::PaneDirection;
 use parking_lot::Mutex;
 use rangeset::intersects_range;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::TryInto;
 use std::sync::Arc;
 use url::Url;
@@ -37,6 +37,43 @@ impl Recency {
     }
 }
 
+/// Logical zone of a tab in the tab bar: pinned on the far left, normal in the
+/// middle, and shelved (parked) on the far right.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TabZone {
+    Pinned,
+    #[default]
+    Normal,
+    Shelved,
+}
+
+impl TabZone {
+    pub fn is_normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    pub fn is_compact(&self) -> bool {
+        matches!(self, Self::Pinned | Self::Shelved)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pinned => "Pinned",
+            Self::Normal => "Normal",
+            Self::Shelved => "Shelved",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "pinned" | "pin" => Some(Self::Pinned),
+            "normal" | "active" => Some(Self::Normal),
+            "shelved" | "shelve" | "parked" => Some(Self::Shelved),
+            _ => None,
+        }
+    }
+}
+
 struct TabInner {
     id: TabId,
     pane: Option<Tree>,
@@ -45,6 +82,9 @@ struct TabInner {
     active: usize,
     zoomed: Option<Arc<dyn Pane>>,
     title: String,
+    zone: TabZone,
+    pin_id: Option<String>,
+    meta: BTreeMap<String, String>,
     recency: Recency,
 }
 
@@ -571,6 +611,48 @@ impl Tab {
         }
     }
 
+    pub fn get_zone(&self) -> TabZone {
+        self.inner.lock().zone
+    }
+
+    pub fn set_zone_raw(&self, zone: TabZone) {
+        self.inner.lock().zone = zone;
+    }
+
+    pub fn get_pin_id(&self) -> Option<String> {
+        self.inner.lock().pin_id.clone()
+    }
+
+    pub fn set_pin_id(&self, pin_id: Option<String>) {
+        self.inner.lock().pin_id = pin_id;
+    }
+
+    pub fn get_meta(&self, key: &str) -> Option<String> {
+        self.inner.lock().meta.get(key).cloned()
+    }
+
+    pub fn set_meta(&self, key: &str, value: Option<String>) -> bool {
+        let mut inner = self.inner.lock();
+        match value {
+            Some(v) if !v.is_empty() => {
+                let changed = inner.meta.get(key).map(String::as_str) != Some(v.as_str());
+                if changed {
+                    inner.meta.insert(key.to_string(), v);
+                }
+                changed
+            }
+            _ => inner.meta.remove(key).is_some(),
+        }
+    }
+
+    pub fn copy_meta(&self) -> BTreeMap<String, String> {
+        self.inner.lock().meta.clone()
+    }
+
+    pub fn replace_meta(&self, meta: BTreeMap<String, String>) {
+        self.inner.lock().meta = meta;
+    }
+
     /// Called by the multiplexer client when building a local tab to
     /// mirror a remote tab.  The supplied `root` is the information
     /// about our counterpart in the remote server.
@@ -808,6 +890,9 @@ impl TabInner {
             active: 0,
             zoomed: None,
             title: String::new(),
+            zone: TabZone::Normal,
+            pin_id: None,
+            meta: BTreeMap::new(),
             recency: Recency::default(),
         }
     }

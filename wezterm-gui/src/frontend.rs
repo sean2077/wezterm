@@ -181,6 +181,7 @@ impl GuiFrontEnd {
                         promise::spawn::spawn_into_main_thread(async move {
                             if mux::activity::Activity::count() == 0 {
                                 log::trace!("Mux is now empty, terminate gui");
+                                Mux::get().release_all_pins();
                                 Connection::get().unwrap().terminate_message_loop();
                             }
                         })
@@ -336,6 +337,7 @@ impl GuiFrontEnd {
                         // If we get here, there are no windows that could have received
                         // the QuitApplication command, therefore it must be ok to quit
                         // immediately
+                        Mux::get().release_all_pins();
                         Connection::get().unwrap().terminate_message_loop();
                     }
                     KeyAssignment::SpawnWindow => {

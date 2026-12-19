@@ -1196,6 +1196,18 @@ impl crate::TermWindow {
             );
         }
 
+        let zone_layout = self.tab_bar.zone_layout();
+        let make_spacer = |px: f32| {
+            let mut spacer = Element::new(&font, ElementContent::Text(String::new()))
+                .colors(bar_colors.clone());
+            spacer.min_width = Some(Dimension::Pixels(px));
+            spacer.max_width = Some(Dimension::Pixels(px));
+            spacer
+        };
+        let mut seen_pinned = false;
+        let mut emitted_pinned_gap = false;
+        let mut emitted_shelved_gap = false;
+
         for item in items {
             match item.item {
                 TabBarItem::LeftStatus if layout.left_status_px > 0. => {
@@ -1206,6 +1218,13 @@ impl crate::TermWindow {
                 }
                 TabBarItem::None | TabBarItem::LeftStatus | TabBarItem::RightStatus => {}
                 TabBarItem::NewTabButton if !layout.show_new_tab => {}
+                TabBarItem::NewTabButton => {
+                    if seen_pinned && !emitted_pinned_gap && zone_layout.pinned_gap_px > 0. {
+                        left_eles.push(make_spacer(zone_layout.pinned_gap_px));
+                        emitted_pinned_gap = true;
+                    }
+                    left_eles.push(item_to_elem(item));
+                }
                 TabBarItem::WindowButton(_) => {
                     if self.config.integrated_title_button_alignment
                         == IntegratedTitleButtonAlignment::Left
@@ -1216,20 +1235,44 @@ impl crate::TermWindow {
                     }
                 }
                 TabBarItem::Tab { tab_idx, active } => {
-                    let tab_width = layout.tab_width(tab_idx);
+                    if item.zone == mux::tab::TabZone::Pinned {
+                        seen_pinned = true;
+                    } else if seen_pinned && !emitted_pinned_gap && zone_layout.pinned_gap_px > 0. {
+                        left_eles.push(make_spacer(zone_layout.pinned_gap_px));
+                        emitted_pinned_gap = true;
+                    }
+                    if item.zone == mux::tab::TabZone::Shelved && !emitted_shelved_gap {
+                        let gap = zone_layout.shelved_spacer_px + zone_layout.shelved_gap_px;
+                        if gap > 0. {
+                            left_eles.push(make_spacer(gap));
+                        }
+                        emitted_shelved_gap = true;
+                    }
+                    let tab_width = item
+                        .allocated_width_px
+                        .unwrap_or_else(|| layout.tab_width(tab_idx));
                     if tab_width == 0. {
                         continue;
                     }
+                    let compact = item.zone.is_compact();
                     let (border_px, pad_px) = layout.chrome(tab_width);
                     let content_width = layout.content_width(tab_width);
-                    let close_width = layout.close_width(content_width);
+                    let close_width = if compact {
+                        0.
+                    } else {
+                        layout.close_width(content_width)
+                    };
                     let suffix_limit = content_width - close_width;
-                    let suffix = item.right_title.as_ref().and_then(|right| {
-                        let width = self
-                            .measure_tab_suffix(&font, &metrics, right, palette, client_width)
-                            .min(suffix_limit);
-                        (width > 0.).then_some((right, width))
-                    });
+                    let suffix = if compact {
+                        None
+                    } else {
+                        item.right_title.as_ref().and_then(|right| {
+                            let width = self
+                                .measure_tab_suffix(&font, &metrics, right, palette, client_width)
+                                .min(suffix_limit);
+                            (width > 0.).then_some((right, width))
+                        })
+                    };
                     let text_width = suffix_limit - suffix.map_or(0., |(_, width)| width);
                     let mut elem = item_to_elem(item);
                     elem.border.left = Dimension::Pixels(border_px);
@@ -1238,7 +1281,7 @@ impl crate::TermWindow {
                     elem.padding.right = Dimension::Pixels(pad_px);
                     elem.max_width = Some(Dimension::Pixels(tab_width));
                     elem.min_height = Some(Dimension::Pixels(metrics.cell_size.height as f32));
-                    if self.config.tab_bar_uniform_width {
+                    if self.config.tab_bar_uniform_width || compact {
                         elem.min_width = Some(Dimension::Pixels(content_width));
                     }
                     let tab_colors = elem.colors.clone();
@@ -1268,7 +1311,6 @@ impl crate::TermWindow {
                     elem.content = ElementContent::Children(children);
                     left_eles.push(elem);
                 }
-                _ => left_eles.push(item_to_elem(item)),
             }
         }
 
@@ -1344,14 +1386,16 @@ impl crate::TermWindow {
 
     fn fancy_tab_drag_visual(&self, computed: &ComputedElement) -> Option<(usize, f32)> {
         let drag = self.tab_drag.as_ref().filter(|d| d.active)?;
-        let cur_idx = {
+        let (cur_idx, zone_start, zone_end) = {
             let mux = Mux::get();
-            let idx = mux
-                .get_window(self.mux_window_id)?
-                .get_tab_idx_for_id(drag.tab_id)?;
-            idx
+            let window = mux.get_window(self.mux_window_id)?;
+            let idx = window.get_tab_idx_for_id(drag.tab_id)?;
+            let zone = window.get_tab_at_idx(idx)?.get_zone();
+            let (start, end) = window.zone_bounds(zone);
+            (idx, start, end)
         };
-        let slots = collect_fancy_tab_slots(computed);
+        let mut slots = collect_fancy_tab_slots(computed);
+        slots.retain(|slot| slot.tab_idx >= zone_start && slot.tab_idx < zone_end);
         let cur_pos = slots.iter().position(|slot| slot.tab_idx == cur_idx)?;
         let visual_min = tab_drag_visual_min(&slots, cur_pos, drag.current_x, drag.grab_offset_x)?;
         let dx = (visual_min - slots[cur_pos].min_x).round();
@@ -1395,7 +1439,13 @@ impl crate::TermWindow {
             .cloned()
             .unwrap_or_else(TabBarColors::default);
         let active_edge = colors.active_tab_edge().map(|c| c.to_linear());
-        if active_edge.is_none() && !self.tab_bar.items().iter().any(|item| item.agent_waiting) {
+        let zone_layout = self.tab_bar.zone_layout();
+        let has_dividers =
+            zone_layout.pinned_divider_x.is_some() || zone_layout.shelved_divider_x.is_some();
+        if active_edge.is_none()
+            && !has_dividers
+            && !self.tab_bar.items().iter().any(|item| item.agent_waiting)
+        {
             return Ok(());
         }
         // Tab indices follow the order of tab entries. The decorative pass
@@ -1448,8 +1498,23 @@ impl crate::TermWindow {
             at_bottom: self.config.tab_bar_at_bottom,
         };
 
-        let (base_decos, dragged_decos) =
+        let (mut base_decos, dragged_decos) =
             tab_bar_decorations_layered(computed.bounds, &tabs, &style);
+        let divider_color = colors.inactive_tab_edge().to_linear().mul_alpha(0.75);
+        let divider_w = scale.round().max(1.);
+        let divider_h = (computed.bounds.height() * 0.56).round().max(6.);
+        let divider_y = computed.bounds.min_y() + ((computed.bounds.height() - divider_h) * 0.5).round();
+        for div_x in [zone_layout.pinned_divider_x, zone_layout.shelved_divider_x]
+            .iter()
+            .copied()
+            .flatten()
+        {
+            push_rect(
+                &mut base_decos,
+                euclid::rect(computed.bounds.min_x() + div_x, divider_y, divider_w, divider_h),
+                divider_color,
+            );
+        }
         self.paint_deco_list(gl_state, DECORATION_ZINDEX, base_decos)?;
         self.paint_deco_list(gl_state, DRAGGED_DECORATION_ZINDEX, dragged_decos)?;
         Ok(())
