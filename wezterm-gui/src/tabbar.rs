@@ -638,7 +638,7 @@ fn compute_zoned_tab_layout(
     let chrome_px = 2. * (fancy.border_px + pad_px);
     let min_compact_px = (3. * fancy.cell_px + chrome_px).ceil();
     let max_compact_px = (16. * fancy.cell_px + chrome_px).ceil().max(min_compact_px);
-    let zone_gap_px = (fancy.cell_px * 0.85).round().max(6.);
+    let zone_gap_px = (fancy.cell_px * 1.75).round().max(14.);
 
     let pinned_gap = if pinned_n > 0 && (normal_n > 0 || fancy.show_new_tab || shelved_n > 0) {
         zone_gap_px
@@ -1207,6 +1207,8 @@ mod tests {
         assert!((plan.widths[1] - plan.widths[2]).abs() <= 1.0);
         assert!(plan.widths[1] > 350.);
         assert_eq!(plan.zone_layout.shelved_spacer_px, 0.);
+        assert_eq!(plan.zone_layout.pinned_gap_px, 18.);
+        assert_eq!(plan.zone_layout.shelved_gap_px, 18.);
         assert!(plan.zone_layout.pinned_divider_x.is_some());
         assert!(plan.zone_layout.shelved_divider_x.is_some());
         // Starts are strictly increasing and account for + button before shelved.

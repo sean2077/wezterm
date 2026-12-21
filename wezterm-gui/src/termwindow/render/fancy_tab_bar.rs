@@ -15,6 +15,7 @@ use std::rc::Rc;
 use wezterm_font::{ClearShapeCache, LoadedFont};
 use wezterm_term::color::{ColorAttribute, ColorPalette};
 use wezterm_term::{CellAttributes, Line};
+use window::color::SrgbaTuple;
 use window::{IntegratedTitleButtonAlignment, RectF, WindowOps};
 
 /// Half a stroke in from the near edge / far edge of a corner glyph, so a
@@ -86,6 +87,28 @@ const TAB_CORNER_RADIUS_CELLS: f32 = 0.40;
 /// Radius of the flare where the active tab's door meets the separator,
 /// as a fraction of the title font's cell height.
 const TAB_DOOR_FLARE_CELLS: f32 = 0.30;
+
+/// Color for the vertical divider between tab bar zones (Pinned / Normal /
+/// Shelved). Blended from `inactive_tab_edge` toward `inactive_tab.fg_color` so
+/// zone boundaries read a clear tier stronger than ordinary intra-zone tab
+/// borders on both dark and light themes without competing with tab accents.
+fn zone_divider_color(colors: &TabBarColors) -> LinearRgba {
+    let edge: SrgbaTuple = colors.inactive_tab_edge().into();
+    let fg: SrgbaTuple = colors.inactive_tab().fg_color.into();
+    edge.interpolate(fg, 0.65).to_linear()
+}
+
+/// Geometry of a centered vertical zone divider inside `bounds`.
+fn zone_divider_rect(bounds: RectF, div_x: f32, scale: f32) -> RectF {
+    let divider_w = (2. * scale).round().max(2.);
+    let divider_h = (bounds.height() * 0.72)
+        .round()
+        .max(8.)
+        .min(bounds.height());
+    let divider_x = bounds.min_x() + div_x - (divider_w * 0.5).floor();
+    let divider_y = bounds.min_y() + ((bounds.height() - divider_h) * 0.5).round();
+    euclid::rect(divider_x, divider_y, divider_w, divider_h)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DecoCorner {
@@ -1197,6 +1220,20 @@ impl crate::TermWindow {
         }
 
         let zone_layout = self.tab_bar.zone_layout();
+        let has_zones =
+            zone_layout.pinned_divider_x.is_some() || zone_layout.shelved_divider_x.is_some();
+        let (mut last_pinned_idx, mut last_normal_idx, mut last_shelved_idx) = (None, None, None);
+        if has_zones {
+            for item in items {
+                if let TabBarItem::Tab { tab_idx, .. } = item.item {
+                    match item.zone {
+                        mux::tab::TabZone::Pinned => last_pinned_idx = Some(tab_idx),
+                        mux::tab::TabZone::Normal => last_normal_idx = Some(tab_idx),
+                        mux::tab::TabZone::Shelved => last_shelved_idx = Some(tab_idx),
+                    }
+                }
+            }
+        }
         let make_spacer = |px: f32| {
             let mut spacer = Element::new(&font, ElementContent::Text(String::new()))
                 .colors(bar_colors.clone());
@@ -1275,6 +1312,19 @@ impl crate::TermWindow {
                     };
                     let text_width = suffix_limit - suffix.map_or(0., |(_, width)| width);
                     let mut elem = item_to_elem(item);
+                    let is_zone_tail = match item.zone {
+                        mux::tab::TabZone::Pinned => last_pinned_idx == Some(tab_idx),
+                        mux::tab::TabZone::Normal => last_normal_idx == Some(tab_idx),
+                        mux::tab::TabZone::Shelved => last_shelved_idx == Some(tab_idx),
+                    };
+                    if has_zones && !active && is_zone_tail {
+                        // Drop the trailing intra-zone border so the zone
+                        // boundary shows only the centered zone divider.
+                        elem.colors.border.right = elem.colors.border.left;
+                        if let Some(hover) = &mut elem.hover_colors {
+                            hover.border.right = hover.border.left;
+                        }
+                    }
                     elem.border.left = Dimension::Pixels(border_px);
                     elem.border.right = Dimension::Pixels(border_px);
                     elem.padding.left = Dimension::Pixels(pad_px);
@@ -1500,10 +1550,7 @@ impl crate::TermWindow {
 
         let (mut base_decos, dragged_decos) =
             tab_bar_decorations_layered(computed.bounds, &tabs, &style);
-        let divider_color = colors.inactive_tab_edge().to_linear().mul_alpha(0.75);
-        let divider_w = scale.round().max(1.);
-        let divider_h = (computed.bounds.height() * 0.56).round().max(6.);
-        let divider_y = computed.bounds.min_y() + ((computed.bounds.height() - divider_h) * 0.5).round();
+        let divider_color = zone_divider_color(&colors);
         for div_x in [zone_layout.pinned_divider_x, zone_layout.shelved_divider_x]
             .iter()
             .copied()
@@ -1511,7 +1558,7 @@ impl crate::TermWindow {
         {
             push_rect(
                 &mut base_decos,
-                euclid::rect(computed.bounds.min_x() + div_x, divider_y, divider_w, divider_h),
+                zone_divider_rect(computed.bounds, div_x, scale),
                 divider_color,
             );
         }
@@ -2260,5 +2307,42 @@ mod decoration_tests {
         assert_eq!(tab1_kids[0].border_rect, euclid::rect(215., 5., 15., 15.));
         assert_eq!(tab1_kids[0].zindex, 12 + DRAGGED_TAB_ZINDEX_OFFSET);
         assert!(tab1_kids[0].zindex < DRAGGED_DECORATION_ZINDEX);
+    }
+
+    #[test]
+    fn zone_divider_is_centered_wider_taller_and_brighter_than_tab_edge() {
+        let bounds = euclid::rect(0., 10., 1000., 30.);
+        let r1 = zone_divider_rect(bounds, 107., 1.0);
+        assert_eq!(r1.width(), 2.);
+        assert_eq!(r1.min_x(), 106.);
+        assert_eq!(r1.max_x(), 108.);
+        assert_eq!(r1.height(), 22.);
+        assert_eq!(r1.min_y(), 14.);
+
+        let r2 = zone_divider_rect(bounds, 200., 2.0);
+        assert_eq!(r2.width(), 4.);
+        assert_eq!(r2.min_x(), 198.);
+        assert_eq!(r2.max_x(), 202.);
+
+        let mut colors = TabBarColors::default();
+        colors.inactive_tab_edge = Some(config::RgbColor::new_8bpc(0x7f, 0x84, 0x9c).into());
+        let mut inactive = colors.inactive_tab();
+        inactive.fg_color = config::RgbColor::new_8bpc(0xcd, 0xd6, 0xf4).into();
+        colors.inactive_tab = Some(inactive);
+
+        let edge = colors.inactive_tab_edge().to_linear();
+        let div = zone_divider_color(&colors);
+        assert!(div.0 > edge.0 && div.1 > edge.1 && div.2 > edge.2);
+        assert!((div.3 - 1.0).abs() < 1e-4);
+
+        // Light theme: divider shifts darker toward dark inactive_tab.fg_color.
+        let mut light = TabBarColors::default();
+        light.inactive_tab_edge = Some(config::RgbColor::new_8bpc(0xda, 0xda, 0xc2).into());
+        let mut light_inactive = light.inactive_tab();
+        light_inactive.fg_color = config::RgbColor::new_8bpc(0x5b, 0x5e, 0x5a).into();
+        light.inactive_tab = Some(light_inactive);
+        let light_edge = light.inactive_tab_edge().to_linear();
+        let light_div = zone_divider_color(&light);
+        assert!(light_div.0 < light_edge.0 && light_div.1 < light_edge.1 && light_div.2 < light_edge.2);
     }
 }
