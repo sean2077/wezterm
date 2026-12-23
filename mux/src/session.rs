@@ -240,6 +240,112 @@ mod tests {
     }
 
     #[test]
+    fn resolve_restore_cwd_walks_up_deleted_subdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing_root = dir.path().join("repo");
+        std::fs::create_dir_all(&existing_root).unwrap();
+        let missing = existing_root.join(".worktrees").join("deleted-branch");
+
+        let mut pane = pane_with_vars(&["zsh"], &[]);
+        pane.cwd = Some(missing.to_string_lossy().into_owned());
+        let resolved = resolve_restore_cwd(&pane).unwrap();
+        assert_eq!(PathBuf::from(resolved), existing_root);
+
+        // Non-host domain preserves its cwd verbatim without probing host fs.
+        let mut wsl_pane = pane.clone();
+        wsl_pane.domain = Some("WSL:Ubuntu".to_string());
+        assert_eq!(
+            resolve_restore_cwd(&wsl_pane).as_deref(),
+            Some(missing.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn synthesize_foreground_agent_vars_captures_unhooked_agy_codex_claude() {
+        let agy_info = procinfo::LocalProcessInfo {
+            pid: 1,
+            ppid: 0,
+            name: "agy".to_string(),
+            executable: PathBuf::from("/home/sean/.local/bin/agy"),
+            argv: vec![
+                "agy".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "--model".to_string(),
+                "Gemini Neon (High)".to_string(),
+                "--conversation".to_string(),
+                "conv-99".to_string(),
+                "-c".to_string(),
+                "ignored prompt".to_string(),
+            ],
+            cwd: PathBuf::from("/tmp"),
+            status: procinfo::LocalProcessStatus::Run,
+            start_time: 0,
+            children: HashMap::new(),
+        };
+        let vars = synthesize_foreground_agent_vars(&agy_info).unwrap();
+        assert_eq!(vars.get(AGENT_NAME).map(String::as_str), Some("agy"));
+        assert_eq!(vars.get(AGENT_SESSION_ID).map(String::as_str), Some("conv-99"));
+        assert_eq!(vars.get(AGENT_SHUTDOWN).map(String::as_str), Some("1"));
+        let parsed: Vec<String> =
+            serde_json::from_str(vars.get(AGENT_RESTORE_ARGV).unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "agy",
+                "--dangerously-skip-permissions",
+                "--model",
+                "Gemini Neon (High)",
+                "--conversation",
+                "conv-99",
+            ]
+        );
+
+        // Fresh agy without --conversation yet still restores agy with its flags.
+        let fresh_agy = procinfo::LocalProcessInfo {
+            argv: vec![
+                "agy".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+            ],
+            ..agy_info.clone()
+        };
+        let fresh_vars = synthesize_foreground_agent_vars(&fresh_agy).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(fresh_vars.get(AGENT_RESTORE_ARGV).unwrap())
+                .unwrap(),
+            vec!["agy", "--dangerously-skip-permissions"]
+        );
+        assert!(!fresh_vars.contains_key(AGENT_SESSION_ID));
+
+        // Plain zsh returns None.
+        let zsh_info = procinfo::LocalProcessInfo {
+            name: "zsh".to_string(),
+            executable: PathBuf::from("/usr/bin/zsh"),
+            argv: vec!["zsh".to_string(), "-i".to_string()],
+            ..agy_info
+        };
+        assert!(synthesize_foreground_agent_vars(&zsh_info).is_none());
+    }
+
+    #[test]
+    fn augment_restore_path_prepends_existing_user_bin_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_bin = dir.path().join(".local").join("bin");
+        let cargo_bin = dir.path().join(".cargo").join("bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+
+        let minimal = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let enriched = augment_restore_path(Some(&minimal), Some(dir.path())).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&enriched).collect();
+        assert_eq!(parts[0], local_bin);
+        assert_eq!(parts[1], cargo_bin);
+
+        // Idempotent when already present.
+        let again = augment_restore_path(Some(&enriched), Some(dir.path())).unwrap();
+        assert_eq!(again, enriched);
+    }
+
+    #[test]
     fn restore_argv_replaces_the_command() {
         let pane = pane_with_vars(
             &["zsh", "-i"],
@@ -1073,6 +1179,41 @@ struct RestoreCommand {
     used_restore_argv: bool,
 }
 
+fn user_bin_candidates(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    dirs
+}
+
+fn augment_restore_path(
+    current_path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<std::ffi::OsString> {
+    let existing: Vec<PathBuf> = current_path
+        .map(|p| std::env::split_paths(p).collect())
+        .unwrap_or_default();
+    let mut additions: Vec<PathBuf> = Vec::new();
+    for dir in user_bin_candidates(home) {
+        if dir.is_dir() && !existing.iter().any(|p| p == &dir) && !additions.iter().any(|p| p == &dir)
+        {
+            additions.push(dir);
+        }
+    }
+    if additions.is_empty() {
+        return current_path.map(|p| p.to_os_string());
+    }
+    additions.extend(existing);
+    std::env::join_paths(additions).ok()
+}
+
 fn command_for(pane: &PaneState) -> Option<RestoreCommand> {
     if pane.user_vars.contains_key(AGENT_RESUME_ARGS) {
         // Both vars are present on snapshots written during the transition:
@@ -1094,6 +1235,17 @@ fn command_for(pane: &PaneState) -> Option<RestoreCommand> {
     let replacement = restore_argv(&pane.user_vars);
     let used_restore_argv = replacement.is_some();
     let argv = replacement.unwrap_or_else(|| pane.argv.clone());
+    let is_host_domain = pane.domain.as_deref().unwrap_or(HOST_DOMAIN) == HOST_DOMAIN;
+    let enriched_path = if used_restore_argv && is_host_domain {
+        let base_path = pane
+            .env
+            .get("PATH")
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("PATH"));
+        augment_restore_path(base_path.as_deref(), Some(config::HOME_DIR.as_path()))
+    } else {
+        None
+    };
     let mut command = match argv.split_first() {
         Some((program, args)) => {
             let mut command = portable_pty::CommandBuilder::new(program);
@@ -1103,16 +1255,40 @@ fn command_for(pane: &PaneState) -> Option<RestoreCommand> {
         None if !pane.env.is_empty() => portable_pty::CommandBuilder::new_default_prog(),
         None => return None,
     };
-    if let Some(cwd) = pane.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+    if let Some(cwd) = resolve_restore_cwd(pane) {
         command.cwd(cwd);
     }
     for (key, value) in &pane.env {
         command.env(key, value);
     }
+    if let Some(path) = enriched_path {
+        command.env("PATH", path);
+    }
     Some(RestoreCommand {
         command,
         used_restore_argv,
     })
+}
+
+/// Build the fallback base-shell command (ignoring `agent.restore_argv`) used
+/// when an agent command fails to spawn so the tab/split is never lost.
+fn base_shell_command_for(pane: &PaneState) -> Option<portable_pty::CommandBuilder> {
+    let mut command = match pane.argv.split_first() {
+        Some((program, args)) => {
+            let mut command = portable_pty::CommandBuilder::new(program);
+            command.args(args);
+            command
+        }
+        None if !pane.env.is_empty() => portable_pty::CommandBuilder::new_default_prog(),
+        None => return None,
+    };
+    if let Some(cwd) = resolve_restore_cwd(pane) {
+        command.cwd(cwd);
+    }
+    for (key, value) in &pane.env {
+        command.env(key, value);
+    }
+    Some(command)
 }
 
 /// Spawn info to record after restoring a pane.  When the pane was started
@@ -1247,6 +1423,147 @@ fn apply_restored_agent_user_vars(
     }
 }
 
+fn filter_whitelisted_agent_argv(
+    program: &str,
+    argv: &[String],
+    bool_flags: &[&str],
+    value_flags: &[&str],
+    session_flag: Option<&str>,
+    allow_resume_subcmd: bool,
+) -> (Vec<String>, Option<String>) {
+    let mut out = vec![program.to_string()];
+    let mut session_id: Option<String> = None;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = &argv[i];
+        if allow_resume_subcmd && arg == "resume" {
+            if let Some(next) = argv.get(i + 1).filter(|v| !v.is_empty() && !v.starts_with('-')) {
+                out.push("resume".to_string());
+                out.push(next.clone());
+                session_id = Some(next.clone());
+                i += 2;
+                continue;
+            }
+        }
+        if bool_flags.iter().any(|f| f == arg) {
+            out.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some(flag) = value_flags.iter().find(|&&f| f == arg) {
+            if let Some(val) = argv.get(i + 1) {
+                out.push((*flag).to_string());
+                out.push(val.clone());
+                if session_flag == Some(*flag) && !val.is_empty() {
+                    session_id = Some(val.clone());
+                }
+                i += 2;
+                continue;
+            }
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if value_flags.iter().any(|&f| f == flag) {
+                out.push(arg.clone());
+                if session_flag == Some(flag) && !val.is_empty() {
+                    session_id = Some(val.to_string());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (out, session_id)
+}
+
+/// Fallback when a pane is running `agy`, `codex`, or `claude` in the
+/// foreground but `agent.restore_argv` has not been published via hooks yet
+/// (e.g., before the first prompt or when a hook timed out).
+fn synthesize_foreground_agent_vars(
+    info: &procinfo::LocalProcessInfo,
+) -> Option<BTreeMap<String, String>> {
+    let exe_str = info.executable.to_string_lossy();
+    let probe = if exe_str.is_empty() {
+        info.name.as_str()
+    } else {
+        exe_str.as_ref()
+    };
+    let (agent_name, restore_list, session_id) = if is_agy_executable(probe)
+        || is_agy_executable(&info.name)
+    {
+        let (list, sid) = filter_whitelisted_agent_argv(
+            "agy",
+            &info.argv,
+            &["--dangerously-skip-permissions"],
+            &[
+                "--model",
+                "--effort",
+                "--mode",
+                "--agent",
+                "--add-dir",
+                "--project",
+                "--settings",
+                "--conversation",
+            ],
+            Some("--conversation"),
+            false,
+        );
+        ("agy", list, sid)
+    } else if is_codex_executable(probe) || is_codex_executable(&info.name) {
+        let (list, sid) = filter_whitelisted_agent_argv(
+            "codex",
+            &info.argv,
+            &["--dangerously-bypass-approvals-and-sandbox", "--full-auto"],
+            &[
+                "-p",
+                "--profile",
+                "-m",
+                "--model",
+                "-c",
+                "--config",
+                "-a",
+                "--ask-for-approval",
+                "-s",
+                "--sandbox",
+            ],
+            None,
+            true,
+        );
+        ("codex", list, sid)
+    } else if is_named_agent_executable("claude", probe)
+        || is_named_agent_executable("claude", &info.name)
+    {
+        let (list, sid) = filter_whitelisted_agent_argv(
+            "claude",
+            &info.argv,
+            &["--dangerously-skip-permissions"],
+            &[
+                "--permission-mode",
+                "--model",
+                "--effort",
+                "--settings",
+                "--add-dir",
+                "--resume",
+            ],
+            Some("--resume"),
+            false,
+        );
+        ("claude", list, sid)
+    } else {
+        return None;
+    };
+
+    let restore_json = serde_json::to_string(&restore_list).ok()?;
+    let mut vars = BTreeMap::new();
+    vars.insert(AGENT_NAME.to_string(), agent_name.to_string());
+    vars.insert(AGENT_SHUTDOWN.to_string(), "1".to_string());
+    vars.insert(AGENT_RESTORE_ARGV.to_string(), restore_json);
+    if let Some(sid) = session_id {
+        vars.insert(AGENT_SESSION_ID.to_string(), sid);
+    }
+    Some(vars)
+}
+
 /// Serializable state for one pane, or `None` when the pane has no local
 /// spawn command (ssh/tmux); such panes are pruned instead of being silently
 /// replaced by the default shell.
@@ -1271,10 +1588,14 @@ fn pane_state(pane: &Arc<dyn Pane>) -> Option<PaneState> {
     // Do not let a stale agy record resume a conversation after the user has
     // exited it: the pane is now a shell (or another program) even though its
     // last agent vars were never cleared.
+    let fg_policy = if pane.is_dead() {
+        CachePolicy::AllowStale
+    } else {
+        CachePolicy::FetchImmediate
+    };
     if !agent_foreground_active(
         user_vars.get(AGENT_NAME),
-        pane.get_foreground_process_name(CachePolicy::FetchImmediate)
-            .as_deref(),
+        pane.get_foreground_process_name(fg_policy).as_deref(),
     ) {
         for key in [
             AGENT_NAME,
@@ -1288,6 +1609,15 @@ fn pane_state(pane: &Arc<dyn Pane>) -> Option<PaneState> {
             AGENT_TITLE,
         ] {
             user_vars.remove(key);
+        }
+    }
+    if !pane.is_dead() && !user_vars.contains_key(AGENT_RESTORE_ARGV) {
+        if let Some(fg_info) = pane.get_foreground_process_info(CachePolicy::FetchImmediate) {
+            if let Some(synth) = synthesize_foreground_agent_vars(&fg_info) {
+                for (k, v) in synth {
+                    user_vars.entry(k).or_insert(v);
+                }
+            }
         }
     }
     Some(PaneState {
@@ -1498,33 +1828,60 @@ fn build_layout_node<'a>(
                 let used_restore_argv = command.as_ref().is_some_and(|cmd| cmd.used_restore_argv);
                 let skip_fixup = skip_domain_fixup(second_state, command.as_ref());
                 let spawn_info = restored_spawn_info(second_state, command.as_ref());
+                let cwd = resolve_restore_cwd(second_state);
                 if let Some(delay) = stagger.next_delay(used_restore_argv, Instant::now()) {
                     smol::Timer::after(delay).await;
                 }
-                mux.split_pane(
-                    anchor.pane_id(),
-                    SplitRequest {
-                        direction: *direction,
-                        target_is_second: true,
-                        top_level: false,
-                        size,
-                    },
-                    SplitSource::Restore {
-                        command: command.map(|cmd| cmd.command),
-                        command_dir: nonempty_cwd(second_state),
-                        skip_domain_fixup: skip_fixup,
-                    },
-                    spawn_domain(second_state),
-                )
-                .await
-                .map(|(pane, _)| {
-                    stagger.record_spawn(used_restore_argv, Instant::now());
-                    if spawn_info.is_some() {
-                        pane.set_spawn_info(spawn_info);
+                let primary = mux
+                    .split_pane(
+                        anchor.pane_id(),
+                        SplitRequest {
+                            direction: *direction,
+                            target_is_second: true,
+                            top_level: false,
+                            size,
+                        },
+                        SplitSource::Restore {
+                            command: command.map(|cmd| cmd.command),
+                            command_dir: cwd.clone(),
+                            skip_domain_fixup: skip_fixup,
+                        },
+                        spawn_domain(second_state),
+                    )
+                    .await;
+                match primary {
+                    Ok((pane, _)) => {
+                        stagger.record_spawn(used_restore_argv, Instant::now());
+                        if spawn_info.is_some() {
+                            pane.set_spawn_info(spawn_info);
+                        }
+                        apply_restored_agent_user_vars(mux, &pane, second_state, used_restore_argv);
+                        Ok(pane)
                     }
-                    apply_restored_agent_user_vars(mux, &pane, second_state, used_restore_argv);
-                    pane
-                })
+                    Err(err) if used_restore_argv => {
+                        log::warn!(
+                            "split pane {second_leaf}: agent restore failed ({err:#}); falling back to base shell"
+                        );
+                        mux.split_pane(
+                            anchor.pane_id(),
+                            SplitRequest {
+                                direction: *direction,
+                                target_is_second: true,
+                                top_level: false,
+                                size,
+                            },
+                            SplitSource::Restore {
+                                command: base_shell_command_for(second_state),
+                                command_dir: cwd,
+                                skip_domain_fixup: second_state.skip_domain_fixup,
+                            },
+                            spawn_domain(second_state),
+                        )
+                        .await
+                        .map(|(pane, _)| pane)
+                    }
+                    Err(err) => Err(err),
+                }
             }
             (None, _) => Err(anyhow!(
                 "{direction:?} split does not fit in {axis_total} cells"
@@ -1559,6 +1916,40 @@ fn build_layout_node<'a>(
 
 fn nonempty_cwd(pane: &PaneState) -> Option<String> {
     pane.cwd.clone().filter(|cwd| !cwd.is_empty())
+}
+
+/// Resolve a saved working directory for local spawns: if a deleted worktree
+/// or temp folder no longer exists, walk up to the nearest existing ancestor
+/// (falling back to `$HOME`) so tab restore never fails with `ENOENT`.
+fn resolve_restore_cwd(pane: &PaneState) -> Option<String> {
+    let raw = nonempty_cwd(pane)?;
+    if pane.domain.as_deref().unwrap_or(HOST_DOMAIN) != HOST_DOMAIN {
+        return Some(raw);
+    }
+    let path = Path::new(&raw);
+    if path.is_dir() {
+        return Some(raw);
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if !ancestor.as_os_str().is_empty() && ancestor.is_dir() {
+            log::warn!(
+                "restore cwd '{}' no longer exists; falling back to '{}'",
+                raw,
+                ancestor.display()
+            );
+            return Some(ancestor.to_string_lossy().into_owned());
+        }
+    }
+    let home = config::HOME_DIR.as_path();
+    if home.is_dir() {
+        log::warn!(
+            "restore cwd '{}' no longer exists; falling back to '{}'",
+            raw,
+            home.display()
+        );
+        return Some(home.to_string_lossy().into_owned());
+    }
+    None
 }
 
 /// Build a serializable `TabState` for one tab, returning `None` if no pane in
@@ -1640,33 +2031,55 @@ pub(crate) async fn restore_tab_into_window(
     let used_restore_argv = command.as_ref().is_some_and(|cmd| cmd.used_restore_argv);
     let skip_fixup = skip_domain_fixup(root_state, command.as_ref());
     let spawn_info = restored_spawn_info(root_state, command.as_ref());
+    let cwd = resolve_restore_cwd(root_state);
     if let Some(delay) = stagger.next_delay(used_restore_argv, Instant::now()) {
         smol::Timer::after(delay).await;
     }
     let size = config::configuration().initial_size(0, None);
-    let (tab, pane, window_id) = mux
+    let (tab, pane, window_id, effective_used_restore_argv) = match mux
         .spawn_tab_for_restore(
             target_window,
             spawn_domain(root_state),
             command.map(|cmd| cmd.command),
-            nonempty_cwd(root_state),
+            cwd.clone(),
             size,
             workspace.to_string(),
             skip_fixup,
         )
         .await
-        .with_context(|| format!("root pane {root_leaf}"))?;
-    stagger.record_spawn(used_restore_argv, Instant::now());
+    {
+        Ok((tab, pane, window_id)) => (tab, pane, window_id, used_restore_argv),
+        Err(err) if used_restore_argv => {
+            log::warn!(
+                "root pane {root_leaf}: agent restore failed ({err:#}); falling back to base shell"
+            );
+            let (tab, pane, window_id) = mux
+                .spawn_tab_for_restore(
+                    target_window,
+                    spawn_domain(root_state),
+                    base_shell_command_for(root_state),
+                    cwd,
+                    size,
+                    workspace.to_string(),
+                    root_state.skip_domain_fixup,
+                )
+                .await
+                .with_context(|| format!("root pane {root_leaf} fallback"))?;
+            (tab, pane, window_id, false)
+        }
+        Err(err) => return Err(err).with_context(|| format!("root pane {root_leaf}")),
+    };
+    stagger.record_spawn(effective_used_restore_argv, Instant::now());
     tab.set_title(&saved_tab.title);
     tab.set_zone_raw(saved_tab.zone);
     tab.set_pin_id(saved_tab.pin_id.clone());
     if !saved_tab.meta.is_empty() {
         tab.replace_meta(saved_tab.meta.clone());
     }
-    if spawn_info.is_some() {
+    if effective_used_restore_argv && spawn_info.is_some() {
         pane.set_spawn_info(spawn_info);
     }
-    apply_restored_agent_user_vars(mux, &pane, root_state, used_restore_argv);
+    apply_restored_agent_user_vars(mux, &pane, root_state, effective_used_restore_argv);
     let mut leaf_pane_ids = vec![None; saved_tab.panes.len()];
     leaf_pane_ids[root_leaf] = Some(pane.pane_id());
     let mut split_errors = Vec::new();

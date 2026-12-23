@@ -35,6 +35,7 @@ use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
 
 pub mod activity;
 pub mod client;
+pub mod closed_tabs;
 pub mod connui;
 pub mod domain;
 pub mod localpane;
@@ -108,6 +109,12 @@ static LAST_SUBSCRIBER_ID: AtomicUsize = AtomicUsize::new(0);
 pub struct Mux {
     session_operation: smol::lock::Mutex<()>,
     instance_id: String,
+    startup_skip_restore: Mutex<Option<bool>>,
+    recorded_closed_tabs: Mutex<HashSet<TabId>>,
+    recorded_closed_windows: Mutex<HashSet<WindowId>>,
+    last_live_snapshot_digest: Mutex<Option<Vec<u8>>>,
+    live_sync_scheduled: AtomicBool,
+    live_sync_timer_started: AtomicBool,
     tabs: RwLock<HashMap<TabId, Arc<Tab>>>,
     panes: RwLock<HashMap<PaneId, Arc<dyn Pane>>>,
     windows: RwLock<HashMap<WindowId, Window>>,
@@ -453,6 +460,12 @@ impl Mux {
         Self {
             session_operation: smol::lock::Mutex::new(()),
             instance_id: crate::pins::generate_unique_id("mux"),
+            startup_skip_restore: Mutex::new(None),
+            recorded_closed_tabs: Mutex::new(HashSet::new()),
+            recorded_closed_windows: Mutex::new(HashSet::new()),
+            last_live_snapshot_digest: Mutex::new(None),
+            live_sync_scheduled: AtomicBool::new(false),
+            live_sync_timer_started: AtomicBool::new(false),
             tabs: RwLock::new(HashMap::new()),
             panes: RwLock::new(HashMap::new()),
             windows: RwLock::new(HashMap::new()),
@@ -874,6 +887,9 @@ impl Mux {
             // Snapshot live pinned tabs and release their leases before
             // tearing down the window's tabs so the next launch restores them.
             self.release_pins_for_closing_window(window_id, &window);
+            // Snapshot non-pinned tabs into closed-tabs.json and remove this
+            // window from live-sessions.json before tearing down its tabs.
+            self.record_closing_window(window_id, &window, "close");
 
             // Gather all the domains referenced by this window
             let mut domains_of_window = HashSet::new();
@@ -956,6 +972,7 @@ impl Mux {
 
     /// Explicitly close a tab and remove its persistent pin entry when pinned.
     pub fn unpin_and_remove_tab(&self, tab_id: TabId) -> Option<Arc<Tab>> {
+        self.record_closing_tab(tab_id);
         if let Some(tab) = self.get_tab(tab_id) {
             if tab.get_zone() == TabZone::Pinned {
                 if let Some(pin_id) = tab.get_pin_id() {
@@ -965,7 +982,9 @@ impl Mux {
                 tab.set_pin_id(None);
             }
         }
-        self.remove_tab(tab_id)
+        let tab = self.remove_tab(tab_id);
+        self.schedule_live_session_sync();
+        tab
     }
 
     pub fn remove_tab(&self, tab_id: TabId) -> Option<Arc<Tab>> {
@@ -982,6 +1001,18 @@ impl Mux {
         let live_tab_ids: Vec<TabId> = self.tabs.read().keys().cloned().collect();
         let mut dead_windows = vec![];
         let dead_tab_ids: Vec<TabId>;
+
+        // Snapshot any tabs whose panes are all dead (e.g. shell `exit` / Ctrl+D)
+        // BEFORE `win.prune_dead_tabs` clears their pane trees.
+        let window_ids_to_check: Vec<WindowId> = match self.windows.try_read() {
+            Some(windows) => windows.keys().copied().collect(),
+            None => Vec::new(),
+        };
+        for wid in window_ids_to_check {
+            if let Some(win) = self.get_window(wid) {
+                self.record_dying_tabs_before_prune(&win);
+            }
+        }
 
         {
             let mut windows = match self.windows.try_write() {

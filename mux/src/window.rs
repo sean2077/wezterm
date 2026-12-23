@@ -169,6 +169,29 @@ impl Window {
         self.invalidate();
     }
 
+    /// Move `tab_id` to `desired_idx` clamped inside its own zone after
+    /// normalizing zone order (`[Pinned][Normal][Shelved]`).
+    pub fn move_tab_to_zone_index(&mut self, tab_id: TabId, desired_idx: usize) {
+        self.normalize_zone_order();
+        let Some(cur_idx) = self.get_tab_idx_for_id(tab_id) else {
+            return;
+        };
+        let zone = self.tabs[cur_idx].get_zone();
+        let target_idx = self.clamp_tab_index_for_zone(zone, desired_idx);
+        if cur_idx == target_idx {
+            return;
+        }
+        let active_id = self.get_active_tab().map(|tab| tab.tab_id());
+        let tab = self.tabs.remove(cur_idx);
+        self.tabs.insert(target_idx.min(self.tabs.len()), tab);
+        if let Some(active_id) = active_id {
+            if let Some(idx) = self.get_tab_idx_for_id(active_id) {
+                self.active_tab_idx = idx;
+            }
+        }
+        self.invalidate();
+    }
+
     /// Move `tab_id` to the canonical entry slot of `target_zone` after its
     /// zone flag has already been updated.
     pub fn place_tab_in_zone(&mut self, tab_id: TabId, old_zone: TabZone, target_zone: TabZone) {

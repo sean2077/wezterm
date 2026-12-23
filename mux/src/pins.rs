@@ -99,8 +99,27 @@ pub fn pinned_tabs_path() -> PathBuf {
     config::DATA_DIR.join("pinned-tabs.json")
 }
 
-fn is_quake_mode() -> bool {
-    config::configuration().quake.enabled
+pub fn is_quake_mode() -> bool {
+    if config::configuration().quake.enabled {
+        return true;
+    }
+    // Linux/macOS quake instances may launch with `--class org.wezfurlong.wezterm.quake`
+    // without enabling the Windows-only hotkey dropdown config.
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if arg == "--class" {
+            if let Some(val) = args.next() {
+                if val.to_ascii_lowercase().contains("quake") {
+                    return true;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--class=") {
+            if val.to_ascii_lowercase().contains("quake") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn skip_pin_restore_sentinel_path(pins_path: &Path) -> PathBuf {
@@ -180,18 +199,57 @@ impl Drop for PinLockGuard {
     }
 }
 
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
 fn read_pins_file(path: &Path) -> Result<PinnedTabsFile> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            if bytes.is_empty() {
-                return Ok(PinnedTabsFile::default());
+    let parse_one = |candidate: &Path| -> Result<Option<PinnedTabsFile>> {
+        match std::fs::read(candidate) {
+            Ok(bytes) if bytes.is_empty() => Ok(None),
+            Ok(bytes) => {
+                let parsed: PinnedTabsFile = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parsing {}", candidate.display()))?;
+                Ok(Some(parsed))
             }
-            let parsed: PinnedTabsFile = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parsing {}", path.display()))?;
-            Ok(parsed)
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("reading {}", candidate.display())),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PinnedTabsFile::default()),
-        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    match parse_one(path) {
+        Ok(Some(parsed)) => Ok(parsed),
+        Ok(None) => {
+            let bak = backup_path_for(path);
+            match parse_one(&bak) {
+                Ok(Some(parsed)) => {
+                    log::warn!("recovered pinned tabs from backup {}", bak.display());
+                    Ok(parsed)
+                }
+                _ => Ok(PinnedTabsFile::default()),
+            }
+        }
+        Err(err) => {
+            let bak = backup_path_for(path);
+            match parse_one(&bak) {
+                Ok(Some(parsed)) => {
+                    log::warn!(
+                        "pinned tabs {} unreadable ({err:#}); recovered from backup {}",
+                        path.display(),
+                        bak.display()
+                    );
+                    Ok(parsed)
+                }
+                _ => {
+                    log::warn!(
+                        "pinned tabs {} unreadable ({err:#}) and no valid backup; starting empty",
+                        path.display()
+                    );
+                    Ok(PinnedTabsFile::default())
+                }
+            }
+        }
     }
 }
 
@@ -220,7 +278,7 @@ fn is_linux_zombie(_pid: u32) -> bool {
     false
 }
 
-fn is_foreign_wezterm_pid_alive(pid: u32) -> bool {
+pub(crate) fn is_foreign_wezterm_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -264,11 +322,27 @@ fn normalize_orders(pins: &mut [PinEntry]) {
 }
 
 impl Mux {
+    /// Cached per-Mux check of whether startup auto-restore / crash promotion
+    /// should be skipped (Quake mode, `WEZTERM_SKIP_PIN_RESTORE`, or the
+    /// one-shot `<DATA_DIR>/skip-pin-restore` sentinel written by controlled
+    /// `-Action Restart`). Cached once per `Mux` so both `pins` and
+    /// `closed_tabs` observe the same decision without racing to consume the
+    /// sentinel file.
+    pub fn startup_skip_restore_active(&self) -> bool {
+        let mut cached = self.startup_skip_restore.lock();
+        if let Some(val) = *cached {
+            return val;
+        }
+        let val = skip_pin_restore();
+        *cached = Some(val);
+        val
+    }
+
     /// Claim all currently unconsumed pins from `pinned-tabs.json` and restore
     /// them into `window_id` on the far left (`TabZone::Pinned`), preserving
     /// the window's active tab.
     pub async fn claim_unconsumed_pins_into_window(&self, window_id: WindowId) -> Result<usize> {
-        if skip_pin_restore() {
+        if self.startup_skip_restore_active() {
             return Ok(0);
         }
         let path = pinned_tabs_path();

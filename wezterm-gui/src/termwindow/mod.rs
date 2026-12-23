@@ -959,14 +959,18 @@ impl TermWindow {
         crate::update::start_update_checker();
         front_end().record_known_window(window, mux_window_id);
 
-        if !config.quake.enabled && !mux::pins::skip_pin_restore() {
+        {
+            let is_quake = mux::pins::is_quake_mode();
             promise::spawn::spawn(async move {
-                if let Err(err) = Mux::get()
-                    .claim_unconsumed_pins_into_window(mux_window_id)
-                    .await
-                {
-                    log::warn!("claim_unconsumed_pins_into_window({mux_window_id}): {err:#}");
+                let mux = Mux::get();
+                let _ = mux.promote_crashed_sessions();
+                if !is_quake {
+                    if let Err(err) = mux.claim_unconsumed_pins_into_window(mux_window_id).await {
+                        log::warn!("claim_unconsumed_pins_into_window({mux_window_id}): {err:#}");
+                    }
                 }
+                mux.ensure_live_session_timer_started();
+                mux.schedule_live_session_sync();
             })
             .detach();
         }
@@ -2497,7 +2501,7 @@ impl TermWindow {
     /// Debounce persistent snapshot updates whenever a pinned tab's cwd, title,
     /// split layout, or `agent.*` metadata changes.
     pub(crate) fn schedule_pin_sync(&mut self) {
-        if self.config.quake.enabled {
+        if mux::pins::is_quake_mode() {
             return;
         }
         let has_pins = Mux::get()
@@ -3111,7 +3115,9 @@ impl TermWindow {
 
                 match config.window_close_confirmation {
                     WindowCloseConfirmation::NeverPrompt => {
-                        Mux::get().release_all_pins();
+                        let mux = Mux::get();
+                        mux.release_all_pins();
+                        mux.record_all_windows_closing(Some(self.mux_window_id));
                         let con = Connection::get().expect("call on gui thread");
                         con.terminate_message_loop();
                     }
@@ -3559,6 +3565,9 @@ impl TermWindow {
             self.assign_overlay_for_pane(pane_id, overlay);
             promise::spawn::spawn(future).detach();
         } else {
+            if is_last_pane {
+                mux.record_closing_tab(tab.tab_id());
+            }
             mux.remove_pane(pane_id);
         }
     }

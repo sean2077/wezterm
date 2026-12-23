@@ -19,6 +19,9 @@ pub fn confirm_close_pane(
                 Some(tab) => tab,
                 None => return,
             };
+            if tab.iter_panes_ignoring_zoom().len() <= 1 {
+                mux.record_closing_tab(tab.tab_id());
+            }
             tab.kill_pane(pane_id);
         })
         .detach();
@@ -99,7 +102,9 @@ pub fn confirm_quit_program(
     if confirm::run_confirmation("🛑 Really Quit WezTerm?", &mut term)? {
         promise::spawn::spawn_into_main_thread(async move {
             use ::window::{Connection, ConnectionOps};
-            Mux::get().release_all_pins();
+            let mux = Mux::get();
+            mux.release_all_pins();
+            mux.record_all_windows_closing(mux.window_containing_tab(tab_id));
             let con = Connection::get().expect("call on gui thread");
             con.terminate_message_loop();
         })

@@ -105,5 +105,68 @@ impl UserData for MuxWindow {
                 .get_active_tab()
                 .and_then(|tab| tab.get_active_pane().map(|pane| MuxPane(pane.pane_id()))))
         });
+        methods.add_method("closed_history_count", |_, _this, _: ()| {
+            let mux = get_mux()?;
+            Ok(mux.closed_history_count())
+        });
+        methods.add_method("closed_history_list", |lua, _this, _: ()| {
+            let mux = get_mux()?;
+            let list = mux.closed_history_list();
+            let result = lua.create_table()?;
+            for (idx, item) in list.into_iter().enumerate() {
+                let tbl = lua.create_table()?;
+                tbl.set("id", item.id)?;
+                tbl.set("kind", item.kind)?;
+                tbl.set("closed_at", item.closed_at)?;
+                tbl.set("reason", item.reason)?;
+                tbl.set("tabs", item.tabs)?;
+                tbl.set("summary", item.summary)?;
+                result.set(idx + 1, tbl)?;
+            }
+            Ok(result)
+        });
+        methods.add_async_method("reopen_closed", |lua, this, _: ()| async move {
+            let mux = get_mux()?;
+            let outcome = mux
+                .reopen_closed_into_window(this.0)
+                .await
+                .map_err(|err| mlua::Error::external(format!("{err:#}")))?;
+            let tbl = lua.create_table()?;
+            tbl.set("kind", outcome.kind)?;
+            tbl.set("tabs", outcome.tabs)?;
+            tbl.set("panes", outcome.panes)?;
+            tbl.set("failed", outcome.failed)?;
+            tbl.set("failed_panes", outcome.failed_panes)?;
+            tbl.set("new_window", outcome.new_window)?;
+            tbl.set("replaced_empty_tab", outcome.replaced_empty_tab)?;
+            if let Some(wid) = outcome.window_id {
+                tbl.set("window_id", wid)?;
+            }
+            tbl.set("remaining", outcome.remaining)?;
+            Ok(tbl)
+        });
+        methods.add_async_method(
+            "reopen_closed_by_id",
+            |lua, this, entry_id: String| async move {
+                let mux = get_mux()?;
+                let outcome = mux
+                    .reopen_closed_by_id_into_window(this.0, &entry_id)
+                    .await
+                    .map_err(|err| mlua::Error::external(format!("{err:#}")))?;
+                let tbl = lua.create_table()?;
+                tbl.set("kind", outcome.kind)?;
+                tbl.set("tabs", outcome.tabs)?;
+                tbl.set("panes", outcome.panes)?;
+                tbl.set("failed", outcome.failed)?;
+                tbl.set("failed_panes", outcome.failed_panes)?;
+                tbl.set("new_window", outcome.new_window)?;
+                tbl.set("replaced_empty_tab", outcome.replaced_empty_tab)?;
+                if let Some(wid) = outcome.window_id {
+                    tbl.set("window_id", wid)?;
+                }
+                tbl.set("remaining", outcome.remaining)?;
+                Ok(tbl)
+            },
+        );
     }
 }

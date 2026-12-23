@@ -45,6 +45,7 @@
 | build: watch HEAD, commondir refs and packed-refs in wezterm-version | 自用（可提交上游） | — | 上游修复 `wezterm-version/build.rs` 在 linked worktree / packed-refs 下的 `rerun-if-changed` 后可删 |
 | escape-parser: accept omitted params with ';' in DECSTBM and DECSLRM | 自用（可提交上游） | — | 上游支持 `CSI ; r` / `CSI a ; r` 与 `CSI ; s` / `CSI a ; s` 后可删 |
 | mux/gui: 3-zone pinned/shelved tabs, hover tooltip, and single-instance pin leases | 自用 | — | 上游提供等价的固定/搁置标签分区、悬浮详情卡片与持久租约恢复后可删 |
+| mux/gui: Chrome-style closed-tab/window LIFO recovery stack and crash auto-snapshot | 自用 | — | 上游提供跨重启关闭标签/窗口历史恢复栈与崩溃自动快照后可删 |
 
 box model 末字丢失：`compute_element` 只保留放得下的字形，内容框宽度 = 这些字形 advance 从 0 累加的和；`render_element` 再从内容框（平移后的）原点逐个累加同一组 advance，并用严格的 `pos_x + advance > max_x` 截断。两次 f32 累加顺序不同，advance 不是 1/64 整数倍时（彩色 emoji 被缩放进格子，例如 LXGW 缺 `✳` 时回退到 Noto Color Emoji），最后一个字形会超出 1 ulp，被整个丢掉。表现为标签栏标题末字（如 `✳ 服务状态` 显示成 `✳ 服务状`）偶发消失，没有省略号，并随 tab 的 x 坐标变化时有时无。绘制阶段只会拿到测量阶段已接受的格子，所以这条比较只用于防漂移；补丁改为允许 0.5px 余量（`paint_overflows`，单测 `paint_overflow_tests` 用 144 DPI 下 `✳ 服务状态` 量级的 advance 复现了旧比较丢字）。
 
@@ -149,6 +150,22 @@ Agent 集成通过通用 user vars 完成：`agent.name`（如 `agy`）、`agent
 - **悬浮详情卡片（`tab_tooltip.rs`）**：鼠标悬停任意 tab 约 280 ms 后在 `zindex = 80`（正文与标签装饰之上、模态浮层之下）绘制深色边框卡片，已在其他 tab 打开时横向滑动 0 ms 切换，移出/点击/拖拽/按键/失焦立即关闭。内容通过 Lua 同步事件 `format-tab-tooltip(tab, tabs, panes, config)` 定制，底部标签栏向上弹出、顶部向下弹出并自动水平钳位。另新增 `tab-bar-tab-click` 事件供右键菜单定制。
 - **单实例 Pin 持久租约（`mux/src/pins.rs`）**：固定标签持久化在 `<DATA_DIR>/pinned-tabs.json`（可用 `WEZTERM_PINNED_TABS_PATH` 覆盖测试；原子写 + `0600` + `.bak` + 跨平台 `File::lock()` 并发锁），复用 `session.rs` 的 `TabState` 保存完整分屏树、cwd、标题、元数据及 `agent.*`（含实时 `agent.model`/`agent.effort`/`agent.restore_argv`）。新开主窗口（Quake 实例与 `WEZTERM_SKIP_PIN_RESTORE` / 一次性 `<DATA_DIR>/skip-pin-restore` 哨兵跳过）认领全部未消费条目（`lease` 为空或持有 PID 不再是活着的 WezTerm 进程）并以 1.5s 错峰恢复到最左 `Pinned` 区，保持初始普通 tab 聚焦；同进程多开窗口不重复消费。窗口关闭或 `QuitApplication` 先做终态快照并释放租约（保留 Pin）；显式取消 Pin 或确认关闭单个 Pinned tab（专属提示“📌 Really close and unpin this pinned tab?”）才从清单删除。
 - **Codex 恢复与实时 Model/Effort 回填**：`session.rs` 同步扩展 `codex` 前台进程存活检查与 `agent.model`/`agent.model_id`/`agent.effort` 恢复回填（覆盖 `agy` 与 `codex`），`restore-workspace` 保留三分区并接管对应 Pin 租约。
+
+## Chrome 风格关闭标签/窗口恢复栈与崩溃自动快照（自用）
+
+- **持久化 LIFO 恢复栈（`mux/src/closed_tabs.rs`）**：主实例保存在 `<DATA_DIR>/closed-tabs.json`，Quake 实例独立保存在 `<DATA_DIR>/closed-tabs-quake.json`（不与主实例交叉，且 Quake 仍跳过 `pinned-tabs.json`；可用 `WEZTERM_CLOSED_TABS_PATH` 覆盖测试；原子写 + `0600` + `.bak` 自动损毁兜底 + `File::lock()`，上限 20 条），复用 `session.rs` 的 `TabState` 完整保存分屏树、cwd、标题、颜色标记 `meta`、分区及 `agent.*`（含 `agent.restore_argv` 与 1.5s 错峰恢复）。
+  - 关闭单个 tab（显式关闭 `unpin_and_remove_tab`、关闭最后一个 pane 或 shell `exit`/`Ctrl+D` 自然退出）时在销毁 pane 前捕获 `ClosedEntry::Tab`；关闭仅含 1 个未改动 `$HOME` 默认空壳 tab 的窗口时不压栈，避免覆盖有价值的历史；
+  - 关闭窗口（`remove_window_internal` / `QuitApplication`，多窗退出时将当前焦点窗压到栈顶）时打包窗口内全部非 Pinned 标签为 `ClosedEntry::Window`（Pinned 由 `pinned-tabs.json` 独立自动恢复，避免重复）。
+- **实时与定时崩溃自动快照（`<DATA_DIR>/live-sessions.json` / `live-sessions-quake.json`）**：在结构变更/cwd/user-var 更新后 2 秒防抖同步，并辅以每 30 秒一次的摘要去重（空闲零磁盘写入）心跳；正常关窗或退出时从活快照中移除并转入恢复栈；若进程崩溃、被强杀或机器重启，下次启动检测到非存活 WezTerm PID 的活快照时自动将其按时间序提升到恢复栈顶（主实例在受控 `wezterm-fork.py -Action Restart` 的一次性 `skip-pin-restore` 哨兵生效时只清理死快照而不重复入栈；Quake 始终提升自己的快照）。`WEZTERM_SKIP_SESSION_HISTORY=1` 可整体跳过。
+- **恢复鲁棒性加固（`mux/src/session.rs`、`mux/src/pins.rs`）**：
+  - 恢复 `agent.restore_argv` 时自动将存在的 `~/.local/bin`、`~/.cargo/bin`（及 macOS `/opt/homebrew/bin`）拼入子进程 `PATH`，避免桌面/systemd 启动的 GUI 找不到 `agy`/`claude`/`codex`；
+  - 若 `agent.restore_argv` 启动失败自动回退到基础 shell（保留分屏/目录/标题/颜色，不丢失标签）；
+  - 若保存的本地 cwd（如已删 worktree/临时目录）不存在，自动向上回退到最近的现存祖先目录或 `$HOME`；
+  - 前台正运行 `agy`/`codex`/`claude` 但尚未通过 hook 发布 `agent.restore_argv`（例如刚启动尚未发消息）时，直接从 `LocalProcessInfo::argv` 按白名单合成恢复参数；
+  - `pinned-tabs.json`、`closed-tabs.json`、`live-sessions.json` 在主文件截断/损坏时自动从 `.bak` 恢复；`is_quake_mode()` 同时识别 `config.quake.enabled` 与 `--class *quake*`。
+- **Lua 恢复与历史选择器接口（`MuxWindow:reopen_closed()` / `reopen_closed_by_id(id)` / `closed_history_list()` / `closed_history_count()`）**：不改 codec 协议（不升 `CODEC_VERSION`）。弹出栈顶或指定 ID 记录：
+  - `Tab`：恢复到当前窗口对应分区内的原索引并激活（若为单 tab 窗口关闭且当前窗口仅剩 1 个空闲普通空 tab，则原地替换该空 tab）；若原为 `Pinned`，重新分配 `pin_id` 并同步 `pinned-tabs.json`；
+  - `Window`：若当前窗口仅剩 1 个空闲普通空 tab（不计 Pinned，单 pane、无手动标题、无活跃 agent、前台为空闲 shell），直接恢复到当前窗口并替换该空 tab（保留已有 Pinned）；否则（当前窗口已有多个非 Pinned 标签或有运行中程序且待恢复 ≥ 2 个 tab）新开独立窗口恢复并聚焦；若全部恢复失败则将记录压回栈顶避免丢失。
 
 ## 日常维护入口
 

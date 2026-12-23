@@ -69,6 +69,9 @@ impl GuiFrontEnd {
                 | MuxNotification::ActiveWorkspaceChanged(_)
                 | MuxNotification::WindowCreated(_)
                 | MuxNotification::WindowRemoved(_) => {
+                    if let Some(mux) = Mux::try_get() {
+                        mux.schedule_live_session_sync();
+                    }
                     promise::spawn::spawn_into_main_thread(async move {
                         let fe = crate::frontend::front_end();
                         if !fe.is_switching_workspace() {
@@ -101,14 +104,18 @@ impl GuiFrontEnd {
                     })
                     .detach();
                 }
-                MuxNotification::TabTitleChanged { .. } => {}
+                MuxNotification::TabTitleChanged { .. }
+                | MuxNotification::TabAddedToWindow { .. }
+                | MuxNotification::PaneRemoved(_)
+                | MuxNotification::WindowInvalidated(_)
+                | MuxNotification::PaneAdded(_) => {
+                    if let Some(mux) = Mux::try_get() {
+                        mux.schedule_live_session_sync();
+                    }
+                }
                 MuxNotification::WindowTitleChanged { .. } => {}
                 MuxNotification::TabResized(_) => {}
-                MuxNotification::TabAddedToWindow { .. } => {}
-                MuxNotification::PaneRemoved(_) => {}
-                MuxNotification::WindowInvalidated(_) => {}
                 MuxNotification::PaneOutput(_) => {}
-                MuxNotification::PaneAdded(_) => {}
                 MuxNotification::Alert {
                     pane_id,
                     alert:
@@ -167,14 +174,20 @@ impl GuiFrontEnd {
                 }
                 MuxNotification::Alert {
                     pane_id: _,
+                    alert: Alert::CurrentWorkingDirectoryChanged | Alert::SetUserVar { .. },
+                } => {
+                    if let Some(mux) = Mux::try_get() {
+                        mux.schedule_live_session_sync();
+                    }
+                }
+                MuxNotification::Alert {
+                    pane_id: _,
                     alert:
                         Alert::OutputSinceFocusLost
                         | Alert::PaletteChanged
-                        | Alert::CurrentWorkingDirectoryChanged
                         | Alert::WindowTitleChanged(_)
                         | Alert::TabTitleChanged(_)
-                        | Alert::IconTitleChanged(_)
-                        | Alert::SetUserVar { .. },
+                        | Alert::IconTitleChanged(_),
                 } => {}
                 MuxNotification::Empty => {
                     if config::configuration().quit_when_all_windows_are_closed {
@@ -337,7 +350,9 @@ impl GuiFrontEnd {
                         // If we get here, there are no windows that could have received
                         // the QuitApplication command, therefore it must be ok to quit
                         // immediately
-                        Mux::get().release_all_pins();
+                        let mux = Mux::get();
+                        mux.release_all_pins();
+                        mux.record_all_windows_closing(None);
                         Connection::get().unwrap().terminate_message_loop();
                     }
                     KeyAssignment::SpawnWindow => {
