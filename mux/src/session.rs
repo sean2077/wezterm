@@ -280,6 +280,8 @@ mod tests {
             cwd: PathBuf::from("/tmp"),
             status: procinfo::LocalProcessStatus::Run,
             start_time: 0,
+            #[cfg(windows)]
+            console: 0,
             children: HashMap::new(),
         };
         let vars = synthesize_foreground_agent_vars(&agy_info).unwrap();
