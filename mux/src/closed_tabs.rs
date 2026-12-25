@@ -28,12 +28,13 @@ use crate::session::{
     restore_tab_into_window, snapshot_tab_state, write_json_atomic, AgentRestoreStagger, TabState,
     AGENT_RESTORE_STAGGER, MAX_AGENT_RESTORE_STAGGER_TOTAL,
 };
-use crate::tab::{Tab, TabId, TabZone};
+use crate::tab::{Tab, TabGroup, TabId, TabZone};
 use crate::window::{Window, WindowId};
 use crate::{Mux, MuxNotification};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -62,7 +63,19 @@ pub enum ClosedEntry {
         workspace: String,
         #[serde(default)]
         from_window_close: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<TabGroup>,
         tab: TabState,
+    },
+    Group {
+        id: String,
+        closed_at: String,
+        #[serde(default)]
+        workspace: String,
+        #[serde(default)]
+        insert_index: usize,
+        group: TabGroup,
+        tabs: Vec<TabState>,
     },
     Window {
         id: String,
@@ -73,6 +86,8 @@ pub enum ClosedEntry {
         active_tab: usize,
         #[serde(default)]
         reason: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<TabGroup>,
         tabs: Vec<TabState>,
     },
 }
@@ -103,6 +118,8 @@ pub struct LiveWindowSnapshot {
     pub workspace: String,
     #[serde(default)]
     pub active_tab: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<TabGroup>,
     #[serde(default)]
     pub tabs: Vec<TabState>,
 }
@@ -388,19 +405,55 @@ fn summarize_entry(entry: &ClosedEntry) -> ClosedHistorySummary {
             closed_at,
             tab,
             from_window_close,
+            group,
             ..
-        } => ClosedHistorySummary {
-            id: id.clone(),
-            kind: "tab".to_string(),
-            closed_at: closed_at.clone(),
-            reason: if *from_window_close {
-                "window".to_string()
+        } => {
+            let label = tab_brief_label(tab);
+            let summary = match group {
+                Some(g) if !g.title.is_empty() => format!("[{}] {}", g.title, label),
+                _ => label,
+            };
+            ClosedHistorySummary {
+                id: id.clone(),
+                kind: "tab".to_string(),
+                closed_at: closed_at.clone(),
+                reason: if *from_window_close {
+                    "window".to_string()
+                } else {
+                    "tab".to_string()
+                },
+                tabs: 1,
+                summary,
+            }
+        }
+        ClosedEntry::Group {
+            id,
+            closed_at,
+            group,
+            tabs,
+            ..
+        } => {
+            let preview: Vec<String> = tabs.iter().take(3).map(tab_brief_label).collect();
+            let extra = tabs.len().saturating_sub(preview.len());
+            let body = if extra > 0 {
+                format!("{} (+{})", preview.join(", "), extra)
             } else {
-                "tab".to_string()
-            },
-            tabs: 1,
-            summary: tab_brief_label(tab),
-        },
+                preview.join(", ")
+            };
+            let title = if group.title.is_empty() {
+                "●".to_string()
+            } else {
+                group.title.clone()
+            };
+            ClosedHistorySummary {
+                id: id.clone(),
+                kind: "group".to_string(),
+                closed_at: closed_at.clone(),
+                reason: "group".to_string(),
+                tabs: tabs.len(),
+                summary: format!("[{}] {}", title, body),
+            }
+        }
         ClosedEntry::Window {
             id,
             closed_at,
@@ -431,7 +484,9 @@ fn pop_entry_by_id_at(path: &Path, entry_id: &str) -> Result<Option<(ClosedEntry
     let _lock = FileLockGuard::acquire(path)?;
     let mut file = read_closed_file(path)?;
     let Some(pos) = file.entries.iter().position(|e| match e {
-        ClosedEntry::Tab { id, .. } | ClosedEntry::Window { id, .. } => id == entry_id,
+        ClosedEntry::Tab { id, .. }
+        | ClosedEntry::Group { id, .. }
+        | ClosedEntry::Window { id, .. } => id == entry_id,
     }) else {
         return Ok(None);
     };
@@ -510,9 +565,9 @@ fn is_idle_shell_name(name: &str) -> bool {
     )
 }
 
-/// Snapshot the non-Pinned tabs of a window in visual order, returning
-/// `(tabs, adjusted_active_tab_index)`.
-fn snapshot_non_pinned_window_tabs(window: &Window) -> (Vec<TabState>, usize) {
+/// Snapshot the non-Pinned tabs and referenced groups of a window in visual
+/// order, returning `(tabs, groups, adjusted_active_tab_index)`.
+fn snapshot_non_pinned_window_tabs(window: &Window) -> (Vec<TabState>, Vec<TabGroup>, usize) {
     let active_tab_id = window.get_active_tab().map(|t| t.tab_id());
     let mut skipped = 0usize;
     let mut tabs = Vec::new();
@@ -533,14 +588,20 @@ fn snapshot_non_pinned_window_tabs(window: &Window) -> (Vec<TabState>, usize) {
     if active_idx >= tabs.len() {
         active_idx = tabs.len().saturating_sub(1);
     }
-    (tabs, active_idx)
+    let referenced: HashSet<&str> = tabs.iter().filter_map(|t| t.group_id.as_deref()).collect();
+    let groups = window
+        .ordered_groups()
+        .into_iter()
+        .filter(|g| referenced.contains(g.id.as_str()))
+        .collect();
+    (tabs, groups, active_idx)
 }
 
 /// Returns `Some(tab_id)` when `window` currently holds ONLY 1 untouched
-/// ordinary `Normal` tab (ignoring any `Pinned` tabs): single pane, no manual
-/// title, no active agent session, and idle shell foreground. In that state,
-/// reopening a closed window replaces this fresh default tab in-place instead
-/// of opening an extra window.
+/// ordinary `Normal` tab (ignoring any `Pinned` tabs): ungrouped, single pane,
+/// no manual title, no active agent session, and idle shell foreground. In that
+/// state, reopening a closed window replaces this fresh default tab in-place
+/// instead of opening an extra window.
 pub(crate) fn replaceable_single_normal_tab(window: &Window) -> Option<TabId> {
     let mut non_pinned: Vec<&Arc<Tab>> = Vec::new();
     for tab in window.iter_tabs() {
@@ -552,7 +613,7 @@ pub(crate) fn replaceable_single_normal_tab(window: &Window) -> Option<TabId> {
         return None;
     }
     let tab = non_pinned[0];
-    if tab.get_zone() != TabZone::Normal {
+    if tab.get_zone() != TabZone::Normal || tab.get_group_id().is_some() {
         return None;
     }
     if !tab.get_title().is_empty() {
@@ -646,17 +707,18 @@ impl Mux {
             return Ok(false);
         };
         let window_id = self.window_containing_tab(tab_id);
-        let (tab_index, workspace, from_window_close) = if let Some(wid) = window_id {
+        let (tab_index, workspace, from_window_close, group) = if let Some(wid) = window_id {
             if let Some(window) = self.get_window(wid) {
                 let idx = window.get_tab_idx_for_id(tab_id).unwrap_or(0);
                 let ws = window.get_workspace().to_string();
                 let is_last = window.count_tabs() <= 1;
-                (idx, ws, is_last)
+                let grp = window.tab_group(&tab);
+                (idx, ws, is_last, grp)
             } else {
-                (0, crate::DEFAULT_WORKSPACE.to_string(), false)
+                (0, crate::DEFAULT_WORKSPACE.to_string(), false, None)
             }
         } else {
-            (0, crate::DEFAULT_WORKSPACE.to_string(), false)
+            (0, crate::DEFAULT_WORKSPACE.to_string(), false, None)
         };
 
         let mut skipped = 0usize;
@@ -671,7 +733,7 @@ impl Mux {
                 self.recorded_closed_windows.lock().insert(wid);
                 let _ = self.remove_live_window_snapshot_at(wid, live_path);
             }
-            if is_trivial_home_blank_tab(&state) {
+            if group.is_none() && is_trivial_home_blank_tab(&state) {
                 return Ok(false);
             }
         }
@@ -682,7 +744,88 @@ impl Mux {
             tab_index,
             workspace,
             from_window_close,
+            group,
             tab: state,
+        };
+        push_entry_at(closed_path, entry)?;
+        Ok(true)
+    }
+
+    /// Record an entire closing tab group as one `ClosedEntry::Group` entry on
+    /// the recovery stack, marking all its member tabs recorded so teardown
+    /// never duplicates them as individual `ClosedEntry::Tab` entries.
+    pub fn record_closing_group(&self, window_id: WindowId, group_id: &str) {
+        if skip_session_history() {
+            return;
+        }
+        let closed_path = closed_tabs_path();
+        let live_path = live_sessions_path();
+        if let Err(err) =
+            self.record_closing_group_at(window_id, group_id, &closed_path, &live_path)
+        {
+            log::warn!("record closing group {group_id:?} in window {window_id}: {err:#}");
+        }
+    }
+
+    pub fn record_closing_group_at(
+        &self,
+        window_id: WindowId,
+        group_id: &str,
+        closed_path: &Path,
+        live_path: &Path,
+    ) -> Result<bool> {
+        let Some(window) = self.get_window(window_id) else {
+            return Ok(false);
+        };
+        let Some(group) = window.get_group(group_id) else {
+            return Ok(false);
+        };
+        let insert_index = window.group_bounds(group_id).map(|(s, _)| s).unwrap_or(0);
+        let workspace = window.get_workspace().to_string();
+        let member_tabs: Vec<Arc<Tab>> = window
+            .iter_tabs()
+            .filter(|t| t.get_group_id().as_deref() == Some(group_id))
+            .cloned()
+            .collect();
+        let closes_whole_window = !member_tabs.is_empty() && member_tabs.len() == window.count_tabs();
+        drop(window);
+
+        if member_tabs.is_empty() {
+            return Ok(false);
+        }
+
+        {
+            let mut recorded_tabs = self.recorded_closed_tabs.lock();
+            for tab in &member_tabs {
+                recorded_tabs.insert(tab.tab_id());
+            }
+        }
+        if closes_whole_window {
+            self.recorded_closed_windows.lock().insert(window_id);
+            let _ = self.remove_live_window_snapshot_at(window_id, live_path);
+        }
+
+        let mut skipped = 0usize;
+        let mut states = Vec::with_capacity(member_tabs.len());
+        for tab in &member_tabs {
+            if let Some(mut state) = snapshot_tab_state(tab, &mut skipped) {
+                state.pin_id = None;
+                state.zone = TabZone::Normal;
+                state.group_id = Some(group.id.clone());
+                states.push(state);
+            }
+        }
+        if states.is_empty() {
+            return Ok(false);
+        }
+
+        let entry = ClosedEntry::Group {
+            id: generate_unique_id("closed-grp"),
+            closed_at: Utc::now().to_rfc3339(),
+            workspace,
+            insert_index,
+            group,
+            tabs: states,
         };
         push_entry_at(closed_path, entry)?;
         Ok(true)
@@ -776,6 +919,13 @@ impl Mux {
             if !states.is_empty() {
                 self.recorded_closed_windows.lock().insert(window_id);
                 let _ = self.remove_live_window_snapshot_at(window_id, live_path);
+                let referenced: HashSet<&str> =
+                    states.iter().filter_map(|t| t.group_id.as_deref()).collect();
+                let groups = window
+                    .ordered_groups()
+                    .into_iter()
+                    .filter(|g| referenced.contains(g.id.as_str()))
+                    .collect();
                 let count = states.len();
                 push_entry_at(
                     closed_path,
@@ -785,6 +935,7 @@ impl Mux {
                         workspace,
                         active_tab: active_idx,
                         reason: "close".to_string(),
+                        groups,
                         tabs: states,
                     },
                 )?;
@@ -795,9 +946,10 @@ impl Mux {
 
         let mut pushed = 0usize;
         for (idx, tab) in dying_tabs {
+            let group = window.tab_group(&tab);
             if let Some(mut state) = snapshot_tab_state(&tab, &mut skipped) {
                 state.pin_id = None;
-                if window_closing && is_trivial_home_blank_tab(&state) {
+                if window_closing && group.is_none() && is_trivial_home_blank_tab(&state) {
                     continue;
                 }
                 push_entry_at(
@@ -808,6 +960,7 @@ impl Mux {
                         tab_index: idx,
                         workspace: workspace.clone(),
                         from_window_close: window_closing,
+                        group,
                         tab: state,
                     },
                 )?;
@@ -860,11 +1013,13 @@ impl Mux {
             }
         }
 
-        let (tabs, active_tab) = snapshot_non_pinned_window_tabs(window);
+        let (tabs, groups, active_tab) = snapshot_non_pinned_window_tabs(window);
         // Always remove the closing window from live-sessions.json first (lock order: live -> closed).
         let _ = self.remove_live_window_snapshot_at(window_id, live_path);
 
-        if tabs.is_empty() || (tabs.len() == 1 && is_trivial_home_blank_tab(&tabs[0])) {
+        if tabs.is_empty()
+            || (tabs.len() == 1 && groups.is_empty() && is_trivial_home_blank_tab(&tabs[0]))
+        {
             return Ok(false);
         }
 
@@ -875,6 +1030,7 @@ impl Mux {
             workspace,
             active_tab,
             reason: reason.to_string(),
+            groups,
             tabs,
         };
         push_entry_at(closed_path, entry)?;
@@ -949,17 +1105,24 @@ impl Mux {
         let now_str = Utc::now().to_rfc3339();
 
         let mut snapshots: Vec<LiveWindowSnapshot> = Vec::new();
-        let mut fingerprint: Vec<(WindowId, String, usize, Vec<TabState>)> = Vec::new();
+        let mut fingerprint: Vec<(WindowId, String, usize, Vec<TabGroup>, Vec<TabState>)> =
+            Vec::new();
         for window_id in window_ids {
             let Some(window) = self.get_window(window_id) else {
                 continue;
             };
-            let (tabs, active_tab) = snapshot_non_pinned_window_tabs(&window);
+            let (tabs, groups, active_tab) = snapshot_non_pinned_window_tabs(&window);
             if tabs.is_empty() {
                 continue;
             }
             let workspace = window.get_workspace().to_string();
-            fingerprint.push((window_id, workspace.clone(), active_tab, tabs.clone()));
+            fingerprint.push((
+                window_id,
+                workspace.clone(),
+                active_tab,
+                groups.clone(),
+                tabs.clone(),
+            ));
             snapshots.push(LiveWindowSnapshot {
                 pid,
                 instance_id: instance_id.clone(),
@@ -967,6 +1130,7 @@ impl Mux {
                 updated_at: now_str.clone(),
                 workspace,
                 active_tab,
+                groups,
                 tabs,
             });
         }
@@ -1123,7 +1287,9 @@ impl Mux {
             let now_str = Utc::now().to_rfc3339();
             for snap in dead {
                 if snap.tabs.is_empty()
-                    || (snap.tabs.len() == 1 && is_trivial_home_blank_tab(&snap.tabs[0]))
+                    || (snap.tabs.len() == 1
+                        && snap.groups.is_empty()
+                        && is_trivial_home_blank_tab(&snap.tabs[0]))
                 {
                     continue;
                 }
@@ -1134,6 +1300,7 @@ impl Mux {
                     workspace: snap.workspace,
                     active_tab,
                     reason: "crash".to_string(),
+                    groups: snap.groups,
                     tabs: snap.tabs,
                 });
                 promoted += 1;
@@ -1232,6 +1399,7 @@ impl Mux {
                 mut tab,
                 tab_index,
                 from_window_close,
+                group,
                 ..
             } => {
                 let replaceable = if from_window_close {
@@ -1247,6 +1415,7 @@ impl Mux {
                 let restored_is_pinned = tab.zone == TabZone::Pinned;
                 if restored_is_pinned {
                     tab.pin_id = Some(generate_unique_id("pin"));
+                    tab.group_id = None;
                 } else {
                     tab.pin_id = None;
                 }
@@ -1279,7 +1448,30 @@ impl Mux {
                 }
 
                 if let Some(mut window) = self.get_window_mut(window_id) {
-                    window.move_tab_to_zone_index(restored_tab_id, tab_index);
+                    if tab.zone == TabZone::Normal {
+                        if let Some(mut saved_grp) = group {
+                            if window.get_group(&saved_grp.id).is_some() {
+                                // Original group still exists: rejoin at original index and expand on activation.
+                                let _ = window.add_tab_to_group(
+                                    restored_tab_id,
+                                    &saved_grp.id,
+                                    Some(tab_index),
+                                );
+                            } else {
+                                // Original group disappeared when its last tab closed: recreate it.
+                                saved_grp.collapsed = false;
+                                let gid = saved_grp.id.clone();
+                                window.insert_group_meta(saved_grp);
+                                outcome.tab.set_group_id_raw(Some(gid));
+                                window.move_tab_to_zone_index(restored_tab_id, tab_index);
+                                window.normalize_zone_order();
+                            }
+                        } else {
+                            window.move_tab_to_zone_index(restored_tab_id, tab_index);
+                        }
+                    } else {
+                        window.move_tab_to_zone_index(restored_tab_id, tab_index);
+                    }
                     if let Some(idx) = window.get_tab_idx_for_id(restored_tab_id) {
                         window.remember_and_set_active_tab_idx(idx);
                     }
@@ -1302,8 +1494,107 @@ impl Mux {
                     remaining,
                 })
             }
+            ClosedEntry::Group {
+                mut group,
+                tabs: saved_tabs,
+                insert_index,
+                ..
+            } => {
+                if saved_tabs.is_empty() {
+                    return Ok(ReopenOutcome {
+                        kind: "empty".to_string(),
+                        remaining,
+                        ..Default::default()
+                    });
+                }
+
+                let workspace = self
+                    .get_window(window_id)
+                    .map(|w| w.get_workspace().to_string())
+                    .unwrap_or_else(|| crate::DEFAULT_WORKSPACE.to_string());
+
+                // Avoid colliding with an already-live group ID in this window.
+                let group_id_collides = self
+                    .get_window(window_id)
+                    .is_some_and(|w| w.get_group(&group.id).is_some());
+                if group_id_collides || group.id.trim().is_empty() {
+                    group.id = generate_unique_id("grp");
+                }
+                let final_gid = group.id.clone();
+                let was_collapsed = group.collapsed;
+
+                let mut restored_tabs: Vec<TabId> = Vec::new();
+                let mut total_panes = 0usize;
+                let mut failed_tabs = 0usize;
+                let mut failed_panes = 0usize;
+
+                for (idx, saved_tab) in saved_tabs.iter().enumerate() {
+                    let mut tab_copy = saved_tab.clone();
+                    tab_copy.zone = TabZone::Normal;
+                    tab_copy.pin_id = None;
+                    tab_copy.group_id = Some(final_gid.clone());
+                    match restore_tab_into_window(
+                        self,
+                        &tab_copy,
+                        Some(window_id),
+                        &workspace,
+                        &mut agent_stagger,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            total_panes += outcome.panes;
+                            failed_panes += outcome.failed_panes;
+                            restored_tabs.push(outcome.tab.tab_id());
+                        }
+                        Err(err) => {
+                            log::warn!("reopen closed group tab {idx}: {err:#}");
+                            failed_tabs += 1;
+                            failed_panes += tab_copy.panes.len().max(1);
+                        }
+                    }
+                }
+
+                if restored_tabs.is_empty() {
+                    let _ = push_entry_at(closed_path, entry);
+                    anyhow::bail!("failed to restore any tab from closed group");
+                }
+
+                if let Some(mut window) = self.get_window_mut(window_id) {
+                    let has_other_visible = window
+                        .iter_tabs()
+                        .enumerate()
+                        .any(|(i, t)| !restored_tabs.contains(&t.tab_id()) && !window.is_tab_in_collapsed_group(i));
+                    group.collapsed = was_collapsed && has_other_visible;
+                    window.insert_group_meta(group);
+                    // Position the first restored tab near `insert_index` in Normal,
+                    // then `normalize_zone_order` compacts the whole group there.
+                    window.move_tab_to_zone_index(restored_tabs[0], insert_index);
+                    window.normalize_zone_order();
+                    if !was_collapsed || !has_other_visible {
+                        if let Some(idx) = window.get_tab_idx_for_id(restored_tabs[0]) {
+                            window.remember_and_set_active_tab_idx(idx);
+                        }
+                    }
+                }
+                self.recompute_pane_count();
+                self.schedule_live_session_sync();
+
+                Ok(ReopenOutcome {
+                    kind: "group".to_string(),
+                    tabs: restored_tabs.len(),
+                    panes: total_panes,
+                    failed: failed_tabs,
+                    failed_panes,
+                    new_window: false,
+                    replaced_empty_tab: false,
+                    window_id: Some(window_id),
+                    remaining,
+                })
+            }
             ClosedEntry::Window {
                 tabs: saved_tabs,
+                groups: saved_groups,
                 active_tab,
                 workspace: saved_workspace,
                 ..
@@ -1330,6 +1621,28 @@ impl Mux {
                     current_workspace
                 };
 
+                // Remap any group IDs that collide with live groups in target window.
+                let mut gid_remap: HashMap<String, String> = HashMap::new();
+                let mut remapped_groups: Vec<TabGroup> = Vec::with_capacity(saved_groups.len());
+                {
+                    let existing_window = if use_new_window {
+                        None
+                    } else {
+                        self.get_window(window_id)
+                    };
+                    for mut grp in saved_groups {
+                        let collides = existing_window
+                            .as_ref()
+                            .is_some_and(|w| w.get_group(&grp.id).is_some());
+                        if collides || grp.id.trim().is_empty() {
+                            let new_id = generate_unique_id("grp");
+                            gid_remap.insert(grp.id.clone(), new_id.clone());
+                            grp.id = new_id;
+                        }
+                        remapped_groups.push(grp);
+                    }
+                }
+
                 let mut dest_window: Option<WindowId> = if use_new_window {
                     None
                 } else {
@@ -1345,8 +1658,14 @@ impl Mux {
                     // Pinned tabs are owned by pinned-tabs.json; avoid creating duplicates.
                     if tab_copy.zone == TabZone::Pinned {
                         tab_copy.zone = TabZone::Normal;
+                        tab_copy.group_id = None;
                     }
                     tab_copy.pin_id = None;
+                    if let Some(old_gid) = tab_copy.group_id.clone() {
+                        if let Some(new_gid) = gid_remap.get(&old_gid) {
+                            tab_copy.group_id = Some(new_gid.clone());
+                        }
+                    }
                     match restore_tab_into_window(
                         self,
                         &tab_copy,
@@ -1387,6 +1706,9 @@ impl Mux {
                 }
 
                 if let Some(mut window) = self.get_window_mut(dest_window_id) {
+                    for grp in remapped_groups {
+                        window.insert_group_meta(grp);
+                    }
                     window.normalize_zone_order();
                     if let Some((_, target_tab_id)) = restored_tabs
                         .iter()
@@ -1442,7 +1764,7 @@ mod tests {
     use wezterm_term::color::ColorPalette;
     use wezterm_term::{KeyCode, KeyModifiers, Line, MouseEvent, StableRowIndex, TerminalSize};
 
-    static TEST_MUX_LOCK: Mutex<()> = Mutex::new(());
+    use crate::TEST_MUX_LOCK;
     static NEXT_TEST_PANE_ID: AtomicUsize = AtomicUsize::new(10_000);
 
     struct TestPane {
@@ -1733,6 +2055,7 @@ mod tests {
             zoomed: false,
             zone,
             pin_id: None,
+            group_id: None,
             meta: BTreeMap::from([("color_mark".to_string(), "3".to_string())]),
         }
     }
@@ -1753,6 +2076,7 @@ mod tests {
                     tab_index: i,
                     workspace: "default".to_string(),
                     from_window_close: false,
+                    group: None,
                     tab: sample_tab(&format!("tab-{i}"), "/tmp", TabZone::Normal),
                 },
             )
@@ -1801,6 +2125,7 @@ mod tests {
                 tab_index: 0,
                 workspace: "default".to_string(),
                 from_window_close: false,
+                group: None,
                 tab: sample_tab("old", "/tmp/old", TabZone::Normal),
             },
         )
@@ -1817,6 +2142,7 @@ mod tests {
                     updated_at: "2026-12-23T01:00:00Z".to_string(),
                     workspace: "work".to_string(),
                     active_tab: 1,
+                    groups: vec![],
                     tabs: vec![
                         sample_tab("newer-a", "/tmp/a", TabZone::Normal),
                         sample_tab("newer-b", "/tmp/b", TabZone::Shelved),
@@ -1829,6 +2155,7 @@ mod tests {
                     updated_at: "2026-12-23T00:30:00Z".to_string(),
                     workspace: "default".to_string(),
                     active_tab: 0,
+                    groups: vec![],
                     tabs: vec![sample_tab("older-win", "/tmp/c", TabZone::Normal)],
                 },
             ],
@@ -1888,6 +2215,7 @@ mod tests {
                 updated_at: "2026-12-23T01:00:00Z".to_string(),
                 workspace: "default".to_string(),
                 active_tab: 0,
+                groups: vec![],
                 tabs: vec![sample_tab("t1", "/tmp", TabZone::Normal)],
             }],
         };
@@ -2073,6 +2401,7 @@ mod tests {
                 workspace: "default".to_string(),
                 active_tab: 0,
                 reason: "close".to_string(),
+                groups: vec![],
                 tabs: vec![
                     sample_tab("RestoredA", "/tmp/a", TabZone::Normal),
                     sample_tab("RestoredB", "/tmp/b", TabZone::Normal),
@@ -2124,6 +2453,7 @@ mod tests {
                 workspace: "default".to_string(),
                 active_tab: 0,
                 reason: "close".to_string(),
+                groups: vec![],
                 tabs: vec![
                     sample_tab("WinTab1", "/tmp/w1", TabZone::Normal),
                     sample_tab("WinTab2", "/tmp/w2", TabZone::Normal),
@@ -2277,6 +2607,7 @@ mod tests {
                 tab_index: 0,
                 workspace: "default".to_string(),
                 from_window_close: false,
+                group: None,
                 tab: sample_tab("SavedInBak", "/tmp/project", TabZone::Normal),
             }],
         };
@@ -2305,6 +2636,7 @@ mod tests {
                 workspace: "default".to_string(),
                 active_tab: 0,
                 reason: "close".to_string(),
+                groups: vec![],
                 tabs: vec![
                     sample_tab("Work1", "/tmp/proj1", TabZone::Normal),
                     sample_tab("Work2", "/tmp/proj2", TabZone::Normal),
@@ -2347,6 +2679,7 @@ mod tests {
                 tab_index: 0,
                 workspace: "default".to_string(),
                 from_window_close: false,
+                group: None,
                 tab: sample_tab("OlderTab", "/tmp/older", TabZone::Normal),
             },
         )
@@ -2359,6 +2692,7 @@ mod tests {
                 tab_index: 0,
                 workspace: "default".to_string(),
                 from_window_close: false,
+                group: None,
                 tab: sample_tab("NewerTab", "/tmp/newer", TabZone::Normal),
             },
         )
@@ -2389,5 +2723,95 @@ mod tests {
         let after = mux.closed_history_list_at(&closed_path).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, "entry-newer");
+    }
+
+    #[test]
+    fn close_and_reopen_tab_group_preserves_metadata_and_members() {
+        let _guard = TEST_MUX_LOCK.lock();
+        let (mux, domain) = setup_test_mux();
+        let dir = tempfile::tempdir().unwrap();
+        let closed_path = dir.path().join("closed-tabs.json");
+        let live_path = dir.path().join("live-sessions.json");
+
+        let wid = *mux.new_empty_window(Some("default".to_string()), None);
+        let (t0, _) = add_test_tab(&mux, &domain, wid, "/tmp", "Keep", TabZone::Normal, Some("zsh"));
+        let (t1, _) = add_test_tab(&mux, &domain, wid, "/tmp/g1", "G1", TabZone::Normal, Some("zsh"));
+        let (t2, _) = add_test_tab(&mux, &domain, wid, "/tmp/g2", "G2", TabZone::Normal, Some("zsh"));
+
+        let grp = mux
+            .create_tab_group(wid, &[t1.tab_id(), t2.tab_id()], "proj".to_string(), "#007aff".to_string())
+            .unwrap();
+        assert!(mux.record_closing_group_at(wid, &grp.id, &closed_path, &live_path).unwrap());
+        mux.remove_tab(t1.tab_id());
+        mux.remove_tab(t2.tab_id());
+        assert_eq!(mux.get_window(wid).unwrap().count_tabs(), 1);
+        assert_eq!(mux.get_window(wid).unwrap().get_tab_at_idx(0).unwrap().tab_id(), t0.tab_id());
+
+        let list = mux.closed_history_list_at(&closed_path).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, "group");
+        assert_eq!(list[0].tabs, 2);
+        assert!(list[0].summary.contains("[proj]"));
+
+        let outcome = smol::block_on(mux.reopen_closed_into_window_at(wid, &closed_path, &live_path)).unwrap();
+        assert_eq!(outcome.kind, "group");
+        assert_eq!(outcome.tabs, 2);
+        assert_eq!(outcome.remaining, 0);
+
+        let w = mux.get_window(wid).unwrap();
+        assert_eq!(w.count_tabs(), 3);
+        let groups = w.ordered_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "proj");
+        assert_eq!(groups[0].color, "#007aff");
+        assert_eq!(w.group_tab_ids(&groups[0].id).len(), 2);
+    }
+
+    #[test]
+    fn reopen_single_closed_grouped_tab_rejoins_or_recreates_group() {
+        let _guard = TEST_MUX_LOCK.lock();
+        let (mux, domain) = setup_test_mux();
+        let dir = tempfile::tempdir().unwrap();
+        let closed_path = dir.path().join("closed-tabs.json");
+        let live_path = dir.path().join("live-sessions.json");
+
+        let wid = *mux.new_empty_window(Some("default".to_string()), None);
+        let _ = add_test_tab(&mux, &domain, wid, "/tmp", "Outside", TabZone::Normal, Some("zsh"));
+        let (g1, _) = add_test_tab(&mux, &domain, wid, "/tmp/1", "One", TabZone::Normal, Some("zsh"));
+        let (g2, _) = add_test_tab(&mux, &domain, wid, "/tmp/2", "Two", TabZone::Normal, Some("zsh"));
+        let grp = mux
+            .create_tab_group(wid, &[g1.tab_id(), g2.tab_id()], "dev".to_string(), "#34c759".to_string())
+            .unwrap();
+
+        // Close one tab while group still survives, then collapse the group.
+        assert!(mux.record_closing_tab_at(g2.tab_id(), &closed_path, &live_path).unwrap());
+        mux.remove_tab(g2.tab_id());
+        assert!(mux.set_tab_group_collapsed(wid, &grp.id, true).unwrap());
+
+        // Reopen: rejoins existing group and auto-expands it.
+        let out = smol::block_on(mux.reopen_closed_into_window_at(wid, &closed_path, &live_path)).unwrap();
+        assert_eq!(out.kind, "tab");
+        {
+            let w = mux.get_window(wid).unwrap();
+            let live_grp = w.get_group(&grp.id).unwrap();
+            assert!(!live_grp.collapsed);
+            assert_eq!(w.group_tab_ids(&grp.id).len(), 2);
+        }
+
+        // Now close ALL members one by one so the group vanishes, then reopen last closed.
+        let member_ids = mux.get_window(wid).unwrap().group_tab_ids(&grp.id);
+        for tid in member_ids {
+            assert!(mux.record_closing_tab_at(tid, &closed_path, &live_path).unwrap());
+            mux.remove_tab(tid);
+        }
+        assert!(mux.get_window(wid).unwrap().ordered_groups().is_empty());
+
+        let out2 = smol::block_on(mux.reopen_closed_into_window_at(wid, &closed_path, &live_path)).unwrap();
+        assert_eq!(out2.kind, "tab");
+        let w = mux.get_window(wid).unwrap();
+        let recreated = w.ordered_groups();
+        assert_eq!(recreated.len(), 1);
+        assert_eq!(recreated[0].title, "dev");
+        assert_eq!(recreated[0].color, "#34c759");
     }
 }

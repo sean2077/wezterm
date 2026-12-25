@@ -749,6 +749,7 @@ mod tests {
             zoomed: false,
             zone: TabZone::Pinned,
             pin_id: Some(pin_id.to_string()),
+            group_id: None,
             meta: BTreeMap::from([("color_mark".to_string(), "4".to_string())]),
         }
     }

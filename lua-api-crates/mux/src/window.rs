@@ -105,6 +105,106 @@ impl UserData for MuxWindow {
                 .get_active_tab()
                 .and_then(|tab| tab.get_active_pane().map(|pane| MuxPane(pane.pane_id()))))
         });
+        methods.add_method("tab_groups", |lua, this, _: ()| {
+            let mux = get_mux()?;
+            let window = this.resolve(&mux)?;
+            let result = lua.create_table()?;
+            for (idx, group) in window.ordered_groups().into_iter().enumerate() {
+                let tbl = lua.create_table()?;
+                let tab_ids = window.group_tab_ids(&group.id);
+                let bounds = window.group_bounds(&group.id);
+                tbl.set("id", group.id)?;
+                tbl.set("title", group.title)?;
+                tbl.set("color", group.color)?;
+                tbl.set("collapsed", group.collapsed)?;
+                tbl.set("tab_count", tab_ids.len())?;
+                tbl.set("tab_ids", tab_ids)?;
+                if let Some((start, end)) = bounds {
+                    tbl.set("first_index", start)?;
+                    tbl.set("last_index", end.saturating_sub(1))?;
+                }
+                result.set(idx + 1, tbl)?;
+            }
+            Ok(result)
+        });
+        methods.add_method("get_tab_group", |lua, this, group_id: String| {
+            let mux = get_mux()?;
+            let window = this.resolve(&mux)?;
+            let Some(group) = window.get_group(&group_id) else {
+                return Ok(mlua::Value::Nil);
+            };
+            let tbl = lua.create_table()?;
+            let tab_ids = window.group_tab_ids(&group.id);
+            let bounds = window.group_bounds(&group.id);
+            tbl.set("id", group.id)?;
+            tbl.set("title", group.title)?;
+            tbl.set("color", group.color)?;
+            tbl.set("collapsed", group.collapsed)?;
+            tbl.set("tab_count", tab_ids.len())?;
+            tbl.set("tab_ids", tab_ids)?;
+            if let Some((start, end)) = bounds {
+                tbl.set("first_index", start)?;
+                tbl.set("last_index", end.saturating_sub(1))?;
+            }
+            Ok(mlua::Value::Table(tbl))
+        });
+        methods.add_method(
+            "create_tab_group",
+            |lua, this, (tab_ids, title, color): (Vec<TabId>, Option<String>, String)| {
+                let mux = get_mux()?;
+                let group = mux
+                    .create_tab_group(this.0, &tab_ids, title.unwrap_or_default(), color)
+                    .map_err(mlua::Error::external)?;
+                let tbl = lua.create_table()?;
+                tbl.set("id", group.id)?;
+                tbl.set("title", group.title)?;
+                tbl.set("color", group.color)?;
+                tbl.set("collapsed", group.collapsed)?;
+                Ok(tbl)
+            },
+        );
+        methods.add_method(
+            "update_tab_group",
+            |lua, this, (group_id, opts): (String, mlua::Table)| {
+                let mux = get_mux()?;
+                let title: Option<String> = opts.get("title").ok();
+                let color: Option<String> = opts.get("color").ok();
+                let group = mux
+                    .update_tab_group(this.0, &group_id, title, color)
+                    .map_err(mlua::Error::external)?;
+                let tbl = lua.create_table()?;
+                tbl.set("id", group.id)?;
+                tbl.set("title", group.title)?;
+                tbl.set("color", group.color)?;
+                tbl.set("collapsed", group.collapsed)?;
+                Ok(tbl)
+            },
+        );
+        methods.add_method(
+            "set_tab_group_collapsed",
+            |_, this, (group_id, collapsed): (String, bool)| {
+                let mux = get_mux()?;
+                mux.set_tab_group_collapsed(this.0, &group_id, collapsed)
+                    .map_err(mlua::Error::external)
+            },
+        );
+        methods.add_method("ungroup_tabs", |_, this, group_id: String| {
+            let mux = get_mux()?;
+            mux.ungroup_tabs(this.0, &group_id)
+                .map_err(mlua::Error::external)
+        });
+        methods.add_method("close_tab_group", |_, this, group_id: String| {
+            let mux = get_mux()?;
+            mux.close_tab_group(this.0, &group_id)
+                .map_err(mlua::Error::external)
+        });
+        methods.add_method("move_group_to_new_window", |_, this, group_id: String| {
+            let mux = get_mux()?;
+            let new_wid = mux
+                .move_group_to_new_window(this.0, &group_id)
+                .map_err(mlua::Error::external)?;
+            Ok(new_wid.map(MuxWindow))
+        });
         methods.add_method("closed_history_count", |_, _this, _: ()| {
             let mux = get_mux()?;
             Ok(mux.closed_history_count())

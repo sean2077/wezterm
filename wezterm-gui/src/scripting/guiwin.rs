@@ -351,6 +351,17 @@ impl UserData for GuiWin {
                 Ok(())
             },
         );
+        methods.add_method(
+            "close_tab_group",
+            |_, this, (group_id, confirm): (String, Option<bool>)| {
+                let confirm = confirm.unwrap_or(true);
+                this.window
+                    .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                        term_window.close_tab_group(group_id, confirm);
+                    })));
+                Ok(())
+            },
+        );
         methods.add_async_method(
             "get_selection_escapes_for_pane",
             |_, this, pane: UserDataRef<MuxPane>| async move {

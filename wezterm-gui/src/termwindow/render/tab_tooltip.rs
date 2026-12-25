@@ -7,7 +7,9 @@
 
 use crate::tabbar::parse_status_text;
 use crate::termwindow::box_model::*;
-use crate::termwindow::render::fancy_tab_bar::collect_fancy_tab_slots;
+use crate::termwindow::render::fancy_tab_bar::{
+    collect_fancy_group_chips, collect_fancy_tab_slots,
+};
 use crate::termwindow::{TermWindow, TermWindowNotif};
 use crate::utilsprites::RenderMetrics;
 use config::{Dimension, DimensionContext, TabBarColors};
@@ -22,11 +24,17 @@ use window::WindowOps;
 
 const TOOLTIP_ZINDEX: i8 = 80;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(280);
-const TOOLTIP_MAX_LINES: usize = 8;
+const TOOLTIP_MAX_LINES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooltipTarget {
+    Tab(usize),
+    Group(usize),
+}
 
 #[derive(Debug, Default)]
 pub struct TabTooltipState {
-    pub hovered_tab_idx: Option<usize>,
+    pub hovered_target: Option<TooltipTarget>,
     pub hover_since: Option<Instant>,
     pub generation: u64,
     pub visible: bool,
@@ -134,7 +142,7 @@ impl TermWindow {
     pub(crate) fn dismiss_tab_tooltip(&mut self) {
         let was_visible = self.tab_tooltip.visible;
         self.tab_tooltip.generation = self.tab_tooltip.generation.wrapping_add(1);
-        self.tab_tooltip.hovered_tab_idx = None;
+        self.tab_tooltip.hovered_target = None;
         self.tab_tooltip.hover_since = None;
         self.tab_tooltip.visible = false;
         self.tab_tooltip.tab_id = None;
@@ -147,22 +155,30 @@ impl TermWindow {
     }
 
     pub(crate) fn hover_tab_for_tooltip(&mut self, tab_idx: usize) {
+        self.hover_target_for_tooltip(TooltipTarget::Tab(tab_idx));
+    }
+
+    pub(crate) fn hover_group_for_tooltip(&mut self, group_idx: usize) {
+        self.hover_target_for_tooltip(TooltipTarget::Group(group_idx));
+    }
+
+    fn hover_target_for_tooltip(&mut self, target: TooltipTarget) {
         if self.is_tab_drag_active() || self.get_modal().is_some() || !self.show_tab_bar {
             self.dismiss_tab_tooltip();
             return;
         }
-        if self.tab_tooltip.hovered_tab_idx == Some(tab_idx) {
+        if self.tab_tooltip.hovered_target == Some(target) {
             return;
         }
         self.tab_tooltip.generation = self.tab_tooltip.generation.wrapping_add(1);
         let gen = self.tab_tooltip.generation;
-        self.tab_tooltip.hovered_tab_idx = Some(tab_idx);
+        self.tab_tooltip.hovered_target = Some(target);
         self.tab_tooltip.hover_since = Some(Instant::now());
 
-        // Classic browser polish: sliding horizontally across tabs while the
-        // tooltip is already open switches immediately (0ms).
+        // Classic browser polish: sliding horizontally across tabs/groups while
+        // the tooltip is already open switches immediately (0ms).
         if self.tab_tooltip.visible {
-            if self.populate_tab_tooltip(tab_idx) {
+            if self.populate_tooltip_for_target(target) {
                 if let Some(window) = self.window.as_ref() {
                     window.invalidate();
                 }
@@ -192,15 +208,159 @@ impl TermWindow {
         {
             return;
         }
-        let Some(tab_idx) = self.tab_tooltip.hovered_tab_idx else {
+        let Some(target) = self.tab_tooltip.hovered_target else {
             return;
         };
-        if self.populate_tab_tooltip(tab_idx) {
+        if self.populate_tooltip_for_target(target) {
             self.tab_tooltip.visible = true;
             if let Some(window) = self.window.as_ref() {
                 window.invalidate();
             }
         }
+    }
+
+    fn populate_tooltip_for_target(&mut self, target: TooltipTarget) -> bool {
+        match target {
+            TooltipTarget::Tab(tab_idx) => self.populate_tab_tooltip(tab_idx),
+            TooltipTarget::Group(group_idx) => self.populate_group_tooltip(group_idx),
+        }
+    }
+
+    fn group_anchor_span(&self, group_idx: usize) -> Option<(f32, f32)> {
+        if self.config.use_fancy_tab_bar {
+            let computed = self.fancy_tab_bar.as_ref()?;
+            let chip = collect_fancy_group_chips(computed)
+                .into_iter()
+                .find(|c| c.group_idx == group_idx)?;
+            return Some((chip.min_x, chip.max_x));
+        }
+        let item = self.ui_items.iter().find(|item| {
+            matches!(
+                item.item_type,
+                crate::termwindow::UIItemType::TabBar(crate::tabbar::TabBarItem::TabGroup {
+                    group_idx: idx,
+                }) if idx == group_idx
+            )
+        })?;
+        Some((item.x as f32, (item.x + item.width) as f32))
+    }
+
+    fn populate_group_tooltip(&mut self, group_idx: usize) -> bool {
+        let Some((anchor_min_x, anchor_max_x)) = self.group_anchor_span(group_idx) else {
+            return false;
+        };
+        let Some(grp) = self.tab_bar.group(group_idx).cloned() else {
+            return false;
+        };
+        let (tabs, _) = self.get_tab_information();
+        let group_tabs: Vec<_> = tabs
+            .iter()
+            .filter(|t| t.group_id.as_deref() == Some(grp.id.as_str()))
+            .cloned()
+            .collect();
+        if group_tabs.is_empty() {
+            return false;
+        }
+        let panes = self.get_pane_information();
+        let default_fg = ColorSpec::TrueColor(SrgbaTuple(0.937, 0.945, 0.961, 1.0));
+        let default_attrs = CellAttributes::default()
+            .set_foreground(default_fg)
+            .clone();
+        let group_color_hex = group_tabs
+            .first()
+            .and_then(|t| t.group_color.clone())
+            .unwrap_or_else(|| "#007aff".to_string());
+
+        let lua_lines: Option<Vec<Line>> = match config::run_immediate_with_lua_config(|lua| {
+            let Some(lua) = lua else {
+                return Ok(None);
+            };
+            if !config::lua::has_event_handler(&*lua, "format-group-tooltip")? {
+                return Ok(None);
+            }
+            let grp_tbl = lua.create_table()?;
+            grp_tbl.set("id", grp.id.clone())?;
+            grp_tbl.set("title", grp.title.clone())?;
+            grp_tbl.set("color", group_color_hex.clone())?;
+            grp_tbl.set("collapsed", grp.collapsed)?;
+            grp_tbl.set("tab_count", group_tabs.len())?;
+            let lua_group_tabs = lua.create_sequence_from(group_tabs.iter().cloned())?;
+            let lua_all_tabs = lua.create_sequence_from(tabs.iter().cloned())?;
+            let lua_panes = lua.create_sequence_from(panes.iter().cloned())?;
+            let lua_cfg = (*self.config).clone().into_lua(&*lua)?;
+            let v = config::lua::emit_sync_callback(
+                &*lua,
+                (
+                    "format-group-tooltip".to_string(),
+                    (grp_tbl, lua_group_tabs, lua_all_tabs, lua_panes, lua_cfg),
+                ),
+            )?;
+            match v {
+                mlua::Value::Nil => Ok(None),
+                mlua::Value::Table(_) => {
+                    let items = <Vec<FormatItem>>::from_lua(v, &*lua)?;
+                    let per_line = split_format_items_lines(items);
+                    let mut parsed = Vec::with_capacity(per_line.len());
+                    for line_items in per_line {
+                        let esc = format_as_escapes(line_items)?;
+                        parsed.push(parse_status_text(&esc, default_attrs.clone()));
+                    }
+                    Ok(Some(parsed))
+                }
+                _ => {
+                    let s = String::from_lua(v, &*lua)?;
+                    let parsed: Vec<Line> = s
+                        .lines()
+                        .take(TOOLTIP_MAX_LINES)
+                        .map(|l| parse_status_text(l, default_attrs.clone()))
+                        .collect();
+                    Ok(Some(parsed))
+                }
+            }
+        }) {
+            Ok(lines) => lines,
+            Err(err) => {
+                log::warn!("format-group-tooltip: {err:#}");
+                None
+            }
+        };
+
+        let lines = match lua_lines {
+            Some(lines) if !lines.is_empty() => lines,
+            _ => {
+                let mut fallback = Vec::new();
+                let name = if grp.title.is_empty() {
+                    "● Group".to_string()
+                } else {
+                    grp.title.clone()
+                };
+                let state_tag = if grp.collapsed { " [Collapsed]" } else { "" };
+                fallback.push(parse_status_text(
+                    &format!("{} ({} tabs){}", name, group_tabs.len(), state_tag),
+                    default_attrs.clone(),
+                ));
+                for tab in group_tabs.iter().take(TOOLTIP_MAX_LINES.saturating_sub(1)) {
+                    let title = if !tab.tab_title.is_empty() {
+                        tab.tab_title.clone()
+                    } else if let Some(p) = &tab.active_pane {
+                        p.title.clone()
+                    } else {
+                        "Terminal".to_string()
+                    };
+                    fallback.push(parse_status_text(
+                        &format!("#{} {}", tab.tab_index + 1, title),
+                        default_attrs.clone(),
+                    ));
+                }
+                fallback
+            }
+        };
+
+        self.tab_tooltip.tab_id = None;
+        self.tab_tooltip.lines = lines;
+        self.tab_tooltip.anchor_min_x = anchor_min_x;
+        self.tab_tooltip.anchor_max_x = anchor_max_x;
+        true
     }
 
     fn tab_anchor_span(&self, tab_idx: usize) -> Option<(f32, f32)> {

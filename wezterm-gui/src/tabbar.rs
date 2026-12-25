@@ -17,6 +17,29 @@ use termwiz_funcs::{format_as_escapes, FormatColor, FormatItem};
 use wezterm_term::{Line, Progress};
 use window::{IntegratedTitleButton, IntegratedTitleButtonAlignment, IntegratedTitleButtonStyle};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentBadgeState {
+    #[default]
+    None = 0,
+    Done = 1,
+    Error = 2,
+    Running = 3,
+    Waiting = 4,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabGroupEntry {
+    pub id: String,
+    pub title: String,
+    pub color: SrgbaTuple,
+    pub collapsed: bool,
+    pub tab_indices: Vec<usize>,
+    pub first_tab_idx: usize,
+    pub last_tab_idx: usize,
+    pub agent_waiting: bool,
+    pub agent_state: AgentBadgeState,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TabBarZoneLayout {
     pub pinned_gap_px: f32,
@@ -24,12 +47,14 @@ pub struct TabBarZoneLayout {
     pub shelved_spacer_px: f32,
     pub pinned_divider_x: Option<f32>,
     pub shelved_divider_x: Option<f32>,
+    pub group_gap_px: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TabBarState {
     line: Line,
     items: Vec<TabEntry>,
+    groups: Vec<TabGroupEntry>,
     zone_layout: TabBarZoneLayout,
     /// When a tab shows the built-in indeterminate progress spinner, the instant
     /// at which the tab bar should be rebuilt to advance to the next frame;
@@ -43,6 +68,7 @@ pub enum TabBarItem {
     LeftStatus,
     RightStatus,
     Tab { tab_idx: usize, active: bool },
+    TabGroup { group_idx: usize },
     NewTabButton,
     WindowButton(IntegratedTitleButton),
 }
@@ -59,8 +85,13 @@ pub struct TabEntry {
     pub accent: Option<SrgbaTuple>,
     /// Logical tab bar zone (Pinned / Normal / Shelved).
     pub zone: TabZone,
-    /// Pre-computed fancy tab width in pixels (compact for Pinned/Shelved,
-    /// uniform share of remaining space for Normal).
+    /// Index into `TabBarState::groups` when this entry is a group chip or
+    /// belongs to a tab group.
+    pub group_idx: Option<usize>,
+    /// Group accent color (for group chips and grouped tabs).
+    pub group_color: Option<SrgbaTuple>,
+    /// Pre-computed fancy tab width in pixels (compact for Pinned/Shelved/Chips,
+    /// uniform share of remaining space for visible Normal tabs).
     pub allocated_width_px: Option<f32>,
     x: usize,
     width: usize,
@@ -594,58 +625,180 @@ impl FancyTabMetrics {
     }
 }
 
+/// High-contrast foreground text color for a group header pill background.
+pub(crate) fn group_chip_contrast_fg(bg: SrgbaTuple) -> SrgbaTuple {
+    let lum = 0.2126 * bg.0 + 0.7152 * bg.1 + 0.0722 * bg.2;
+    if lum > 0.34 {
+        // Catppuccin Mocha crust (#11111b)
+        SrgbaTuple(0.067, 0.067, 0.106, 1.0)
+    } else {
+        // Bright text (#eff1f5)
+        SrgbaTuple(0.937, 0.945, 0.961, 1.0)
+    }
+}
+
+fn truncate_columns(text: &str, max_cols: usize) -> String {
+    if unicode_column_width(text, None) <= max_cols {
+        return text.to_string();
+    }
+    if max_cols <= 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let budget = max_cols.saturating_sub(2).max(1);
+    for g in Graphemes::new(text) {
+        let w = unicode_column_width(g, None);
+        if used + w > budget {
+            break;
+        }
+        out.push_str(g);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Format the display label inside a Chrome-style group header chip.
+/// - Expanded: group title (or compact `●` for unnamed groups)
+/// - Collapsed: optional aggregate agent badge + `title (N)` / `● (N)`
+pub(crate) fn format_group_chip_label(
+    title: &str,
+    count: usize,
+    collapsed: bool,
+    state: AgentBadgeState,
+    now_secs: u64,
+) -> String {
+    let trimmed = title.trim();
+    let name = if trimmed.is_empty() {
+        "●".to_string()
+    } else {
+        truncate_columns(trimmed, 12)
+    };
+    if !collapsed {
+        return name;
+    }
+    let base = format!("{name} ({count})");
+    match state {
+        AgentBadgeState::Waiting => format!("🔔 {base}"),
+        AgentBadgeState::Running => {
+            let sand = if now_secs % 2 == 0 { "⌛" } else { "⏳" };
+            format!("{sand} {base}")
+        }
+        AgentBadgeState::Error => format!("⚠ {base}"),
+        AgentBadgeState::Done => format!("✅ {base}"),
+        AgentBadgeState::None => base,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct ZonedTabPlan {
     widths: Vec<f32>,
     starts: Vec<f32>,
+    chip_widths: Vec<f32>,
+    chip_starts: Vec<f32>,
     zone_layout: TabBarZoneLayout,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct GroupLayoutInput {
+    collapsed: bool,
+    chip_content_px: f32,
+}
+
 /// Compute per-tab pixel widths and start coordinates across the 3 zones:
-/// `[Pinned (compact)] | [Normal (uniform fill)] [+] | [Shelved (compact)]`.
+/// `[Pinned (compact)] | [Normal (chips + visible uniform fill)] [+] | [Shelved (compact)]`.
 ///
-/// When there are no Pinned or Shelved tabs, widths and coordinates match the
-/// legacy uniform allocation bit-for-bit.
-fn compute_zoned_tab_layout(
+/// When there are no Pinned, Shelved, or grouped tabs, widths and coordinates
+/// match the legacy uniform allocation bit-for-bit.
+fn compute_zoned_tab_layout_with_groups(
     fancy: &FancyTabMetrics,
     zones: &[TabZone],
     compact_content_px: &[Option<f32>],
+    tab_group_idx: &[Option<usize>],
+    groups: &[GroupLayoutInput],
 ) -> ZonedTabPlan {
     let n = zones.len();
     if n == 0 {
         return ZonedTabPlan {
             widths: vec![],
             starts: vec![],
+            chip_widths: vec![],
+            chip_starts: vec![],
             zone_layout: TabBarZoneLayout::default(),
         };
     }
 
     let pinned_n = zones.iter().filter(|&&z| z == TabZone::Pinned).count();
-    let normal_n = zones.iter().filter(|&&z| z == TabZone::Normal).count();
     let shelved_n = zones.iter().filter(|&&z| z == TabZone::Shelved).count();
 
-    if pinned_n == 0 && shelved_n == 0 {
+    if pinned_n == 0 && shelved_n == 0 && groups.is_empty() {
         let widths = (0..n).map(|i| fancy.tab_width(i)).collect();
         let starts = (0..n).map(|i| fancy.tab_start(i)).collect();
         return ZonedTabPlan {
             widths,
             starts,
+            chip_widths: vec![],
+            chip_starts: vec![],
             zone_layout: TabBarZoneLayout::default(),
         };
     }
+
+    let is_tab_hidden = |idx: usize| -> bool {
+        tab_group_idx
+            .get(idx)
+            .copied()
+            .flatten()
+            .and_then(|g| groups.get(g))
+            .is_some_and(|grp| grp.collapsed)
+    };
+    let visible_normal_n = (0..n)
+        .filter(|&i| zones[i] == TabZone::Normal && !is_tab_hidden(i))
+        .count();
+    let has_normal_content = visible_normal_n > 0 || !groups.is_empty();
 
     let pad_px = (fancy.cell_px * 0.5).floor();
     let chrome_px = 2. * (fancy.border_px + pad_px);
     let min_compact_px = (3. * fancy.cell_px + chrome_px).ceil();
     let max_compact_px = (16. * fancy.cell_px + chrome_px).ceil().max(min_compact_px);
+    let min_chip_px = (1.5 * fancy.cell_px + chrome_px).ceil();
+    let max_chip_px = (18. * fancy.cell_px + chrome_px).ceil().max(min_chip_px);
     let zone_gap_px = (fancy.cell_px * 1.75).round().max(14.);
+    let group_gap_px = if groups.is_empty() {
+        0.
+    } else {
+        (fancy.cell_px * 0.6).round().max(5.)
+    };
 
-    let pinned_gap = if pinned_n > 0 && (normal_n > 0 || fancy.show_new_tab || shelved_n > 0) {
+    let pinned_gap = if pinned_n > 0 && (has_normal_content || fancy.show_new_tab || shelved_n > 0) {
         zone_gap_px
     } else {
         0.
     };
     let shelved_gap = if shelved_n > 0 { zone_gap_px } else { 0. };
+
+    // Count inter-unit group gaps inside Normal: one gap between adjacent Normal
+    // units whenever at least one side of the boundary is a group.
+    let mut normal_units: Vec<Option<usize>> = Vec::new();
+    for i in 0..n {
+        if zones[i] != TabZone::Normal {
+            continue;
+        }
+        let g = tab_group_idx.get(i).copied().flatten();
+        match g {
+            Some(gid) => {
+                if normal_units.last().copied().flatten() != Some(gid) {
+                    normal_units.push(Some(gid));
+                }
+            }
+            None => normal_units.push(None),
+        }
+    }
+    let group_gap_count = normal_units
+        .windows(2)
+        .filter(|pair| pair[0].is_some() || pair[1].is_some())
+        .count();
+    let group_gaps_sum = group_gap_px * group_gap_count as f32;
 
     let mut raw_compact = vec![0.0_f32; n];
     let mut raw_compact_sum = 0.0_f32;
@@ -664,11 +817,23 @@ fn compute_zoned_tab_layout(
             raw_compact_sum += w;
         }
     }
+    let mut raw_chips = vec![0.0_f32; groups.len()];
+    for (g_idx, grp) in groups.iter().enumerate() {
+        let w = (grp.chip_content_px + chrome_px + 4.)
+            .ceil()
+            .clamp(min_chip_px, max_chip_px);
+        raw_chips[g_idx] = w;
+        raw_compact_sum += w;
+    }
 
     let total_budget = fancy.tab_pixels as f32;
-    let gaps_sum = pinned_gap + shelved_gap;
+    let gaps_sum = pinned_gap + shelved_gap + group_gaps_sum;
     let avail = (total_budget - gaps_sum).max(0.);
-    let compact_cap = if normal_n > 0 { avail * 0.65 } else { avail };
+    let compact_cap = if visible_normal_n > 0 {
+        avail * 0.65
+    } else {
+        avail
+    };
     let scale = if raw_compact_sum > compact_cap && raw_compact_sum > 0. {
         compact_cap / raw_compact_sum
     } else {
@@ -676,6 +841,7 @@ fn compute_zoned_tab_layout(
     };
 
     let mut widths = vec![0.0_f32; n];
+    let mut chip_widths = vec![0.0_f32; groups.len()];
     let mut final_compact_sum = 0.0_f32;
     for i in 0..n {
         if zones[i].is_compact() {
@@ -684,15 +850,20 @@ fn compute_zoned_tab_layout(
             final_compact_sum += w;
         }
     }
+    for (g_idx, raw_w) in raw_chips.iter().enumerate() {
+        let w = (*raw_w * scale).floor().max(1.);
+        chip_widths[g_idx] = w;
+        final_compact_sum += w;
+    }
 
     let remaining = (avail - final_compact_sum).max(0.);
-    let shelved_spacer = if normal_n > 0 {
+    let shelved_spacer = if visible_normal_n > 0 {
         let rem_int = remaining.floor() as usize;
-        let base = rem_int / normal_n;
-        let rem_extra = rem_int % normal_n;
+        let base = rem_int / visible_normal_n;
+        let rem_extra = rem_int % visible_normal_n;
         let mut normal_seen = 0usize;
         for i in 0..n {
-            if zones[i] == TabZone::Normal {
+            if zones[i] == TabZone::Normal && !is_tab_hidden(i) {
                 let extra = usize::from(normal_seen < rem_extra);
                 widths[i] = (base + extra) as f32;
                 normal_seen += 1;
@@ -706,6 +877,7 @@ fn compute_zoned_tab_layout(
     };
 
     let mut starts = vec![0.0_f32; n];
+    let mut chip_starts = vec![0.0_f32; groups.len()];
     let mut cursor = fancy.left_px;
     let mut pinned_divider_x = None;
     let mut shelved_divider_x = None;
@@ -720,12 +892,42 @@ fn compute_zoned_tab_layout(
         pinned_divider_x = Some(cursor + (pinned_gap * 0.5).floor());
         cursor += pinned_gap;
     }
+
+    let mut seen_normal_unit = false;
+    let mut prev_normal_was_group = false;
+    let mut emitted_chips = vec![false; groups.len()];
     for i in 0..n {
-        if zones[i] == TabZone::Normal {
+        if zones[i] != TabZone::Normal {
+            continue;
+        }
+        if let Some(g_idx) = tab_group_idx.get(i).copied().flatten() {
+            if !emitted_chips[g_idx] {
+                if seen_normal_unit {
+                    cursor += group_gap_px;
+                }
+                chip_starts[g_idx] = cursor;
+                cursor += chip_widths[g_idx];
+                emitted_chips[g_idx] = true;
+                seen_normal_unit = true;
+                prev_normal_was_group = true;
+            }
+            if !groups[g_idx].collapsed {
+                starts[i] = cursor;
+                cursor += widths[i];
+            } else {
+                starts[i] = chip_starts[g_idx];
+            }
+        } else {
+            if seen_normal_unit && prev_normal_was_group {
+                cursor += group_gap_px;
+            }
             starts[i] = cursor;
             cursor += widths[i];
+            seen_normal_unit = true;
+            prev_normal_was_group = false;
         }
     }
+
     if fancy.show_new_tab {
         cursor += fancy.new_tab_px;
     }
@@ -744,14 +946,27 @@ fn compute_zoned_tab_layout(
     ZonedTabPlan {
         widths,
         starts,
+        chip_widths,
+        chip_starts,
         zone_layout: TabBarZoneLayout {
             pinned_gap_px: pinned_gap,
             shelved_gap_px: shelved_gap,
             shelved_spacer_px: shelved_spacer,
             pinned_divider_x,
             shelved_divider_x,
+            group_gap_px,
         },
     }
+}
+
+#[cfg(test)]
+fn compute_zoned_tab_layout(
+    fancy: &FancyTabMetrics,
+    zones: &[TabZone],
+    compact_content_px: &[Option<f32>],
+) -> ZonedTabPlan {
+    let tab_group_idx = vec![None; zones.len()];
+    compute_zoned_tab_layout_with_groups(fancy, zones, compact_content_px, &tab_group_idx, &[])
 }
 
 pub(crate) fn fancy_tab_metrics(
@@ -872,26 +1087,45 @@ pub(crate) fn agent_waiting_state(
     now: SystemTime,
     ttl_seconds: u64,
 ) -> (bool, Option<SystemTime>) {
-    let Some((state, epoch)) = value.split_once(':') else {
-        return (value == "waiting", None);
-    };
-    if state != "waiting" {
-        return (false, None);
-    }
-    if ttl_seconds == 0 {
-        return (true, None);
-    }
+    let (state, expiry) = agent_effective_state(value, now, ttl_seconds);
+    (state == AgentBadgeState::Waiting, expiry)
+}
 
+/// Parse an `agent_state` user var (e.g. `waiting:1730000000`, `running`,
+/// `done:1730000000`, `error:1730000000`) applying TTL rules consistent with
+/// Lua's badge logic. Returns the active state and (for `waiting`) expiry.
+pub(crate) fn agent_effective_state(
+    value: &str,
+    now: SystemTime,
+    waiting_ttl_seconds: u64,
+) -> (AgentBadgeState, Option<SystemTime>) {
+    let (state_str, epoch_opt) = match value.split_once(':') {
+        Some((s, e)) => (s, Some(e)),
+        None => (value, None),
+    };
+    let (badge, ttl_seconds) = match state_str {
+        "waiting" => (AgentBadgeState::Waiting, waiting_ttl_seconds),
+        "running" => (AgentBadgeState::Running, 1800),
+        "error" => (AgentBadgeState::Error, 1800),
+        "done" => (AgentBadgeState::Done, 600),
+        _ => return (AgentBadgeState::None, None),
+    };
+    let Some(epoch) = epoch_opt else {
+        return (badge, None);
+    };
+    if ttl_seconds == 0 {
+        return (badge, None);
+    }
     // Preserve the untimed form used by callers without a numeric timestamp.
     if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
-        return (true, None);
+        return (badge, None);
     }
     let Some(timestamp) = epoch
         .parse::<u64>()
         .ok()
         .and_then(|epoch| UNIX_EPOCH.checked_add(Duration::from_secs(epoch)))
     else {
-        return (false, None);
+        return (AgentBadgeState::None, None);
     };
     // Allow modest clock skew between the pane and GUI without scheduling a
     // timer arbitrarily far into the future for a malformed terminal value.
@@ -899,11 +1133,18 @@ pub(crate) fn agent_waiting_state(
         .duration_since(now)
         .is_ok_and(|d| d > Duration::from_secs(300))
     {
-        return (false, None);
+        return (AgentBadgeState::None, None);
     }
     match timestamp.checked_add(Duration::from_secs(ttl_seconds)) {
-        Some(expiry) if expiry > now => (true, Some(expiry)),
-        _ => (false, None),
+        Some(expiry) if expiry > now => (
+            badge,
+            if badge == AgentBadgeState::Waiting {
+                Some(expiry)
+            } else {
+                None
+            },
+        ),
+        _ => (AgentBadgeState::None, None),
     }
 }
 
@@ -1040,9 +1281,14 @@ mod tests {
             window_id: 0,
             tab_title: String::new(),
             agent_waiting: false,
+            agent_state: super::AgentBadgeState::None,
             zone: super::TabZone::Normal,
             pin_id: None,
             color_mark: None,
+            group_id: None,
+            group_title: None,
+            group_color: None,
+            group_collapsed: false,
         }
     }
 
@@ -1239,6 +1485,81 @@ mod tests {
         assert!(plan.zone_layout.shelved_spacer_px > 500.);
         assert!(plan.starts[1] > 600.);
     }
+
+    #[test]
+    fn zoned_layout_handles_expanded_and_collapsed_tab_groups() {
+        let fancy = super::FancyTabMetrics {
+            tab_pixels: 1000,
+            tab_count: 5,
+            cell_px: 10.,
+            border_px: 1.,
+            close_px: 16.,
+            left_px: 10.,
+            left_status_px: 0.,
+            right_status_px: 100.,
+            left_padding: 5.,
+            native_button_margin: 0.,
+            show_new_tab: true,
+            new_tab_px: 26.,
+        };
+        // Normal tabs: [ungrouped 0] [Group0 expanded: 1, 2] [Group1 collapsed: 3, 4]
+        let zones = [super::TabZone::Normal; 5];
+        let compact = [None; 5];
+        let tab_groups = [None, Some(0), Some(0), Some(1), Some(1)];
+        let groups = [
+            super::GroupLayoutInput {
+                collapsed: false,
+                chip_content_px: 40.,
+            },
+            super::GroupLayoutInput {
+                collapsed: true,
+                chip_content_px: 70.,
+            },
+        ];
+        let plan = super::compute_zoned_tab_layout_with_groups(
+            &fancy,
+            &zones,
+            &compact,
+            &tab_groups,
+            &groups,
+        );
+        // Collapsed tabs take 0 width; only 3 visible Normal tabs share remaining pixels.
+        assert_eq!(plan.widths[3], 0.);
+        assert_eq!(plan.widths[4], 0.);
+        assert!((plan.widths[0] - plan.widths[1]).abs() <= 1.);
+        assert!((plan.widths[1] - plan.widths[2]).abs() <= 1.);
+        assert!(plan.widths[0] > 250.);
+        // Group chips get compact widths and sit immediately before their tabs.
+        assert!(plan.chip_widths[0] > 40. && plan.chip_widths[0] < 100.);
+        assert!(plan.chip_widths[1] > 70. && plan.chip_widths[1] < 130.);
+        assert!(plan.chip_starts[0] > plan.starts[0] + plan.widths[0]);
+        assert_eq!(plan.starts[1], plan.chip_starts[0] + plan.chip_widths[0]);
+        assert!(plan.chip_starts[1] > plan.starts[2] + plan.widths[2]);
+    }
+
+    #[test]
+    fn group_chip_label_formats_expanded_and_collapsed_badges() {
+        assert_eq!(
+            super::format_group_chip_label("api", 3, false, super::AgentBadgeState::Waiting, 0),
+            "api"
+        );
+        assert_eq!(
+            super::format_group_chip_label("", 2, false, super::AgentBadgeState::None, 0),
+            "●"
+        );
+        assert_eq!(
+            super::format_group_chip_label("api", 3, true, super::AgentBadgeState::Waiting, 0),
+            "🔔 api (3)"
+        );
+        assert_eq!(
+            super::format_group_chip_label("", 2, true, super::AgentBadgeState::Running, 1),
+            "⏳ ● (2)"
+        );
+        assert_eq!(
+            super::format_group_chip_label("gs", 4, true, super::AgentBadgeState::None, 0),
+            "gs (4)"
+        );
+    }
 }
 
 impl TabBarState {
@@ -1252,10 +1573,13 @@ impl TabBarState {
                 agent_waiting: false,
                 accent: None,
                 zone: TabZone::Normal,
+                group_idx: None,
+                group_color: None,
                 allocated_width_px: None,
                 x: 1,
                 width: 1,
             }],
+            groups: vec![],
             zone_layout: TabBarZoneLayout::default(),
             next_progress_frame_due: None,
         }
@@ -1267,6 +1591,14 @@ impl TabBarState {
 
     pub fn items(&self) -> &[TabEntry] {
         &self.items
+    }
+
+    pub fn groups(&self) -> &[TabGroupEntry] {
+        &self.groups
+    }
+
+    pub fn group(&self, idx: usize) -> Option<&TabGroupEntry> {
+        self.groups.get(idx)
     }
 
     pub fn zone_layout(&self) -> &TabBarZoneLayout {
@@ -1360,6 +1692,8 @@ impl TabBarState {
                 agent_waiting: false,
                 accent: None,
                 zone: TabZone::Normal,
+                group_idx: None,
+                group_color: None,
                 allocated_width_px: None,
                 x: *x,
                 width,
@@ -1488,12 +1822,87 @@ impl TabBarState {
                     if tab.is_active {
                         active_tab_no = tab.tab_index;
                     }
+                    if tab.group_collapsed {
+                        return TitleText {
+                            items: vec![],
+                            len: 0,
+                            has_indeterminate: false,
+                            right: None,
+                            left: None,
+                            accent: None,
+                        };
+                    }
                     compute_tab_title(tab, config, callback, false, first_pass_max(tab.tab_index))
                 })
                 .collect()
         } else {
             vec![]
         };
+
+        // Collect contiguous Normal-zone tab groups in visual order.
+        let mut groups: Vec<TabGroupEntry> = Vec::new();
+        let mut tab_group_idx: Vec<Option<usize>> = vec![None; tab_info.len()];
+        if config.show_tabs_in_tab_bar {
+            for (idx, tab) in tab_info.iter().enumerate() {
+                if tab.zone != TabZone::Normal {
+                    continue;
+                }
+                let Some(ref gid) = tab.group_id else {
+                    continue;
+                };
+                if let Some(last) = groups.last_mut() {
+                    if last.id == *gid && last.last_tab_idx + 1 == idx {
+                        last.tab_indices.push(idx);
+                        last.last_tab_idx = idx;
+                        last.agent_waiting |= tab.agent_waiting;
+                        last.agent_state = last.agent_state.max(tab.agent_state);
+                        tab_group_idx[idx] = Some(groups.len() - 1);
+                        continue;
+                    }
+                }
+                let color = tab
+                    .group_color
+                    .as_deref()
+                    .and_then(|s| s.parse::<SrgbaTuple>().ok())
+                    .unwrap_or_else(|| SrgbaTuple(0.0, 0.478, 1.0, 1.0));
+                let g_idx = groups.len();
+                groups.push(TabGroupEntry {
+                    id: gid.clone(),
+                    title: tab.group_title.clone().unwrap_or_default(),
+                    color,
+                    collapsed: tab.group_collapsed,
+                    tab_indices: vec![idx],
+                    first_tab_idx: idx,
+                    last_tab_idx: idx,
+                    agent_waiting: tab.agent_waiting,
+                    agent_state: tab.agent_state,
+                });
+                tab_group_idx[idx] = Some(g_idx);
+            }
+        }
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let group_chip_lines: Vec<Line> = groups
+            .iter()
+            .map(|grp| {
+                let label = format_group_chip_label(
+                    &grp.title,
+                    grp.tab_indices.len(),
+                    grp.collapsed,
+                    grp.agent_state,
+                    now_secs,
+                );
+                let fg = group_chip_contrast_fg(grp.color);
+                let mut attrs = CellAttributes::default();
+                attrs
+                    .set_background(ColorSpec::TrueColor(grp.color))
+                    .set_foreground(ColorSpec::TrueColor(fg));
+                parse_status_text(&label, attrs)
+            })
+            .collect();
 
         let zoned_plan = fancy_tab.map(|fancy| {
             let zones: Vec<TabZone> = tab_info.iter().map(|t| t.zone).collect();
@@ -1509,7 +1918,21 @@ impl TabBarState {
                     Some(measure_suffix(&measured_line))
                 })
                 .collect();
-            compute_zoned_tab_layout(fancy, &zones, &compact_content_px)
+            let group_inputs: Vec<GroupLayoutInput> = groups
+                .iter()
+                .enumerate()
+                .map(|(g_idx, grp)| GroupLayoutInput {
+                    collapsed: grp.collapsed,
+                    chip_content_px: measure_suffix(&group_chip_lines[g_idx]),
+                })
+                .collect();
+            compute_zoned_tab_layout_with_groups(
+                fancy,
+                &zones,
+                &compact_content_px,
+                &tab_group_idx,
+                &group_inputs,
+            )
         });
         let zone_layout = zoned_plan
             .as_ref()
@@ -1572,6 +1995,8 @@ impl TabBarState {
                 agent_waiting: false,
                 accent: None,
                 zone: TabZone::Normal,
+                group_idx: None,
+                group_color: None,
                 allocated_width_px: None,
                 x,
                 width: left_status_line.len(),
@@ -1602,6 +2027,8 @@ impl TabBarState {
                 agent_waiting: false,
                 accent: None,
                 zone: TabZone::Normal,
+                group_idx: None,
+                group_color: None,
                 allocated_width_px: None,
                 x: button_start,
                 width,
@@ -1609,10 +2036,62 @@ impl TabBarState {
             *x += width;
         };
 
+        let mut emitted_group_chips = vec![false; groups.len()];
         for (tab_idx, tab_title) in tab_titles.iter().enumerate() {
             if !new_tab_emitted && first_shelved_idx == Some(tab_idx) {
                 emit_new_tab_button(&mut x, &mut line, &mut items);
                 new_tab_emitted = true;
+            }
+            let g_idx_opt = tab_group_idx[tab_idx];
+            if let Some(g_idx) = g_idx_opt {
+                if !emitted_group_chips[g_idx] {
+                    emitted_group_chips[g_idx] = true;
+                    let grp = &groups[g_idx];
+                    let chip_line = if config.use_fancy_tab_bar {
+                        group_chip_lines[g_idx].clone()
+                    } else {
+                        let retro_label = format!(
+                            " {} ",
+                            format_group_chip_label(
+                                &grp.title,
+                                grp.tab_indices.len(),
+                                grp.collapsed,
+                                grp.agent_state,
+                                now_secs,
+                            )
+                        );
+                        let mut attrs = CellAttributes::default();
+                        attrs
+                            .set_background(ColorSpec::TrueColor(grp.color))
+                            .set_foreground(ColorSpec::TrueColor(group_chip_contrast_fg(
+                                grp.color,
+                            )));
+                        parse_status_text(&retro_label, attrs)
+                    };
+                    let chip_w = chip_line.len();
+                    let chip_alloc = zoned_plan
+                        .as_ref()
+                        .and_then(|plan| plan.chip_widths.get(g_idx).copied());
+                    items.push(TabEntry {
+                        item: TabBarItem::TabGroup { group_idx: g_idx },
+                        title: chip_line.clone(),
+                        right_title: None,
+                        agent_waiting: grp.collapsed && grp.agent_waiting,
+                        accent: Some(grp.color),
+                        zone: TabZone::Normal,
+                        group_idx: Some(g_idx),
+                        group_color: Some(grp.color),
+                        allocated_width_px: chip_alloc,
+                        x,
+                        width: chip_w,
+                    });
+                    line.append_line(chip_line, SEQ_ZERO);
+                    x += chip_w;
+                }
+                if groups[g_idx].collapsed {
+                    // Collapsed member tabs are hidden from the tab bar.
+                    continue;
+                }
             }
             let zone = tab_info[tab_idx].zone;
             let compact = zone.is_compact();
@@ -1717,6 +2196,8 @@ impl TabBarState {
                 agent_waiting: tab_info[tab_idx].agent_waiting,
                 accent: tab_title.accent,
                 zone,
+                group_idx: g_idx_opt,
+                group_color: g_idx_opt.map(|g| groups[g].color),
                 allocated_width_px,
                 x: tab_start_idx,
                 width,
@@ -1790,6 +2271,8 @@ impl TabBarState {
             agent_waiting: false,
             accent: None,
             zone: TabZone::Normal,
+            group_idx: None,
+            group_color: None,
             allocated_width_px: None,
             x,
             width: status_space_available,
@@ -1815,6 +2298,7 @@ impl TabBarState {
         Self {
             line,
             items,
+            groups,
             zone_layout,
             next_progress_frame_due: has_indeterminate_progress.then(next_spinner_frame_due),
         }

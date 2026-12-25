@@ -6,8 +6,8 @@ use crate::colorease::ColorEase;
 use crate::frontend::{front_end, try_front_end};
 use crate::inputmap::InputMap;
 use crate::overlay::{
-    confirm_close_pane, confirm_close_pinned_tab, confirm_close_tab, confirm_close_window,
-    confirm_quit_program, launcher,
+    confirm_close_pane, confirm_close_pinned_tab, confirm_close_tab, confirm_close_tab_group,
+    confirm_close_window, confirm_quit_program, launcher,
     start_overlay, start_overlay_pane, CopyModeParams, CopyOverlay, LauncherArgs, LauncherFlags,
     QuickSelectOverlay,
 };
@@ -16,7 +16,7 @@ use crate::scripting::guiwin::GuiWin;
 use crate::scrollbar::*;
 use crate::selection::Selection;
 use crate::shapecache::*;
-use crate::tabbar::{agent_waiting_state, TabBarItem, TabBarState};
+use crate::tabbar::{TabBarItem, TabBarState};
 use crate::termwindow::background::{
     load_background_image, reload_background_image, LoadedBackgroundLayer,
 };
@@ -186,16 +186,31 @@ impl UIItem {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) enum TabDragKind {
+    Tab {
+        /// Stable mux TabId of the tab being dragged.
+        tab_id: TabId,
+        /// Tab index when the drag began, restored if Escape cancels the drag.
+        origin_idx: usize,
+        /// Snapshot of the tab's original group (if any), restored on Escape.
+        origin_group: Option<mux::tab::TabGroup>,
+    },
+    Group {
+        /// Stable group ID of the tab group being dragged as a unit.
+        group_id: String,
+        /// Original Normal-zone unit position, restored if Escape cancels the drag.
+        origin_unit_pos: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct TabDragState {
-    /// Stable mux TabId of the tab being dragged.
-    pub tab_id: TabId,
-    /// Tab index when the drag began, restored if Escape cancels the drag.
-    pub origin_idx: usize,
+    pub kind: TabDragKind,
     /// Pointer X coordinate (window pixels) where the left button went down.
     pub press_x: f32,
     /// Latest pointer X coordinate (window pixels).
     pub current_x: f32,
-    /// Offset from the grabbed tab's left edge to `press_x`.
+    /// Offset from the grabbed tab/group's left edge to `press_x`.
     pub grab_offset_x: f32,
     /// True once horizontal movement crossed the drag threshold.
     pub active: bool,
@@ -240,12 +255,22 @@ pub struct TabInformation {
     pub tab_title: String,
     /// True when any pane in this tab has agent_state == "waiting[:epoch]".
     pub agent_waiting: bool,
+    /// Highest-priority effective agent badge state across all panes in this tab.
+    pub agent_state: crate::tabbar::AgentBadgeState,
     /// Logical zone of this tab (Pinned / Normal / Shelved).
     pub zone: mux::tab::TabZone,
     /// Stable pin identifier when pinned.
     pub pin_id: Option<String>,
     /// Optional persisted color mark metadata ("0".."8").
     pub color_mark: Option<String>,
+    /// Optional Chrome-style tab group ID (Normal zone only).
+    pub group_id: Option<String>,
+    /// Optional group title (may be empty string for an unnamed color-dot group).
+    pub group_title: Option<String>,
+    /// Optional group color hex string ("#rrggbb").
+    pub group_color: Option<String>,
+    /// True when this tab belongs to a currently collapsed group.
+    pub group_collapsed: bool,
 }
 
 impl UserData for TabInformation {
@@ -263,6 +288,10 @@ impl UserData for TabInformation {
         });
         fields.add_field_method_get("pin_id", |_, this| Ok(this.pin_id.clone()));
         fields.add_field_method_get("color_mark", |_, this| Ok(this.color_mark.clone()));
+        fields.add_field_method_get("group_id", |_, this| Ok(this.group_id.clone()));
+        fields.add_field_method_get("group_title", |_, this| Ok(this.group_title.clone()));
+        fields.add_field_method_get("group_color", |_, this| Ok(this.group_color.clone()));
+        fields.add_field_method_get("group_collapsed", |_, this| Ok(this.group_collapsed));
         fields.add_field_method_get("active_pane", |_, this| {
             if let Some(pane) = &this.active_pane {
                 Ok(Some(pane.clone()))
@@ -2464,24 +2493,13 @@ impl TermWindow {
         let max = window.count_tabs();
         ensure!(max > 0, "no more tabs");
 
-        // This logic is coupled with the CliSubCommand::ActivateTab
-        // logic in wezterm/src/main.rs. If you update this, update that!
-        let active = window.get_active_tab_idx() as isize;
-        let tab = active + delta;
-        let tab = if wrap {
-            let tab = if tab < 0 { max as isize + tab } else { tab };
-            (tab as usize % max) as isize
-        } else {
-            if tab < 0 {
-                0
-            } else if tab >= max as isize {
-                max as isize - 1
-            } else {
-                tab
-            }
-        };
+        let active = window.get_active_tab_idx();
+        // Relative tab cycling skips tabs hidden inside collapsed groups.
+        let target = window
+            .next_visible_tab_idx(active, delta, wrap)
+            .unwrap_or(active);
         drop(window);
-        self.activate_tab(tab)
+        self.activate_tab(target as isize)
     }
 
     fn activate_last_tab(&mut self) -> anyhow::Result<()> {
@@ -2542,6 +2560,10 @@ impl TermWindow {
             "cannot move a tab out of range"
         );
 
+        let moving_tab_id = window
+            .get_tab_at_idx(from_idx)
+            .map(|t| t.tab_id())
+            .ok_or_else(|| anyhow!("no tab at index {from_idx}"))?;
         let moving_zone = window
             .get_tab_at_idx(from_idx)
             .map(|t| t.get_zone())
@@ -2552,14 +2574,7 @@ impl TermWindow {
             return Ok(());
         }
 
-        let active_tab_id = window.get_active_tab().map(|t| t.tab_id());
-        let tab = window.remove_tab_idx(from_idx);
-        window.insert_tab_at_idx(to_idx, &tab);
-        if let Some(active_id) = active_tab_id {
-            if let Some(new_active_idx) = window.get_tab_idx_for_id(active_id) {
-                window.set_active_tab_idx_without_saving(new_active_idx);
-            }
-        }
+        window.move_tab_to_zone_index(moving_tab_id, to_idx);
 
         drop(window);
         if moving_zone == mux::tab::TabZone::Pinned {
@@ -2874,25 +2889,29 @@ impl TermWindow {
 
     fn move_tab_relative(&mut self, delta: isize) -> anyhow::Result<()> {
         let mux = Mux::get();
-        let window = mux
-            .get_window(self.mux_window_id)
-            .ok_or_else(|| anyhow!("no such window"))?;
+        let (moved, is_pinned) = {
+            let mut window = mux
+                .get_window_mut(self.mux_window_id)
+                .ok_or_else(|| anyhow!("no such window"))?;
 
-        let max = window.count_tabs();
-        ensure!(max > 0, "no more tabs");
-
-        let active = window.get_active_tab_idx();
-        let tab = active as isize + delta;
-        let tab = if tab < 0 {
-            0usize
-        } else if tab >= max as isize {
-            max - 1
-        } else {
-            tab as usize
+            ensure!(window.count_tabs() > 0, "no more tabs");
+            let active_tab = window
+                .get_active_tab()
+                .ok_or_else(|| anyhow!("no active tab"))?;
+            let tab_id = active_tab.tab_id();
+            let is_pinned = active_tab.get_zone() == mux::tab::TabZone::Pinned;
+            let moved = window.move_tab_relative_chrome(tab_id, delta);
+            (moved, is_pinned)
         };
-
-        drop(window);
-        self.move_tab(tab)
+        if moved {
+            if is_pinned {
+                self.schedule_pin_sync();
+            }
+            mux.schedule_live_session_sync();
+            self.update_title();
+            self.update_scrollbar();
+        }
+        Ok(())
     }
 
     pub fn perform_key_assignment(
@@ -3608,6 +3627,50 @@ impl TermWindow {
         }
     }
 
+    pub fn close_tab_group(&mut self, group_id: String, confirm: bool) {
+        let mux = Mux::get();
+        let mux_window_id = self.mux_window_id;
+        let (group_label, tab_count, active_tab) = {
+            let Some(window) = mux.get_window(mux_window_id) else {
+                return;
+            };
+            let Some(group) = window.get_group(&group_id) else {
+                return;
+            };
+            let count = window.group_tab_ids(&group_id).len();
+            if count == 0 {
+                return;
+            }
+            let active = window.get_active_tab().map(Arc::clone);
+            (group.title, count, active)
+        };
+
+        if confirm {
+            let Some(tab) = active_tab else {
+                return;
+            };
+            let tab_id = tab.tab_id();
+            let Some(window) = self.window.clone() else {
+                return;
+            };
+            let (overlay, future) = start_overlay(self, &tab, move |tab_id, term| {
+                confirm_close_tab_group(
+                    group_id,
+                    group_label,
+                    tab_count,
+                    term,
+                    mux_window_id,
+                    tab_id,
+                    window,
+                )
+            });
+            self.assign_overlay(tab_id, overlay);
+            promise::spawn::spawn(future).detach();
+        } else {
+            let _ = mux.close_tab_group(mux_window_id, &group_id);
+        }
+    }
+
     fn close_current_tab(&mut self, confirm: bool) {
         let mux = Mux::get();
         let tab = match mux.get_active_tab_for_window(self.mux_window_id) {
@@ -3829,6 +3892,7 @@ impl TermWindow {
                 // zoomed away lights the ring without changing the badge; the
                 // ring is meant to catch exactly that hidden case.
                 let mut agent_waiting = false;
+                let mut agent_state = crate::tabbar::AgentBadgeState::None;
                 for positioned in tab.iter_panes_ignoring_zoom() {
                     let other_vars;
                     let vars = match &active_pane {
@@ -3841,8 +3905,12 @@ impl TermWindow {
                         }
                     };
                     if let Some(value) = vars.get("agent_state") {
-                        let (waiting, expiry) = agent_waiting_state(value, now_wall, ttl_seconds);
-                        agent_waiting |= waiting;
+                        let (eff_state, expiry) =
+                            crate::tabbar::agent_effective_state(value, now_wall, ttl_seconds);
+                        agent_state = agent_state.max(eff_state);
+                        if eff_state == crate::tabbar::AgentBadgeState::Waiting {
+                            agent_waiting = true;
+                        }
                         if let Some(expiry) = expiry {
                             next_waiting_expiry =
                                 Some(next_waiting_expiry.map_or(expiry, |cur| cur.min(expiry)));
@@ -3850,6 +3918,7 @@ impl TermWindow {
                     }
                 }
 
+                let group = window.tab_group(tab);
                 TabInformation {
                     tab_index: idx,
                     tab_id: tab.tab_id(),
@@ -3862,9 +3931,14 @@ impl TermWindow {
                     tab_title: tab.get_title(),
                     active_pane,
                     agent_waiting,
+                    agent_state,
                     zone: tab.get_zone(),
                     pin_id: tab.get_pin_id(),
                     color_mark: tab.get_meta("color_mark"),
+                    group_id: group.as_ref().map(|g| g.id.clone()),
+                    group_title: group.as_ref().map(|g| g.title.clone()),
+                    group_color: group.as_ref().map(|g| g.color.clone()),
+                    group_collapsed: group.as_ref().is_some_and(|g| g.collapsed),
                 }
             })
             .collect();

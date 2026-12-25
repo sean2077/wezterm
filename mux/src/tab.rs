@@ -74,6 +74,17 @@ impl TabZone {
     }
 }
 
+/// Chrome-style tab group living inside the `Normal` tab bar zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabGroup {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub color: String,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
 struct TabInner {
     id: TabId,
     pane: Option<Tree>,
@@ -84,6 +95,7 @@ struct TabInner {
     title: String,
     zone: TabZone,
     pin_id: Option<String>,
+    group_id: Option<String>,
     meta: BTreeMap<String, String>,
     recency: Recency,
 }
@@ -627,6 +639,28 @@ impl Tab {
         self.inner.lock().pin_id = pin_id;
     }
 
+    pub fn get_group_id(&self) -> Option<String> {
+        self.inner.lock().group_id.clone()
+    }
+
+    pub fn set_group_id_raw(&self, group_id: Option<String>) -> bool {
+        let normalized = group_id.and_then(|id| {
+            let trimmed = id.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        let mut inner = self.inner.lock();
+        if inner.group_id != normalized {
+            inner.group_id = normalized;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn get_meta(&self, key: &str) -> Option<String> {
         self.inner.lock().meta.get(key).cloned()
     }
@@ -892,6 +926,7 @@ impl TabInner {
             title: String::new(),
             zone: TabZone::Normal,
             pin_id: None,
+            group_id: None,
             meta: BTreeMap::new(),
             recency: Recency::default(),
         }

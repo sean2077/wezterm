@@ -1,8 +1,10 @@
 use crate::tabbar::TabBarItem;
-use crate::termwindow::render::fancy_tab_bar::collect_fancy_tab_slots;
+use crate::termwindow::render::fancy_tab_bar::{
+    collect_fancy_group_chips, collect_fancy_tab_slots,
+};
 use crate::termwindow::{
-    GuiWin, MouseCapture, PositionedSplit, ScrollHit, TabDragState, TermWindowNotif, UIItem,
-    UIItemType, TMB,
+    GuiWin, MouseCapture, PositionedSplit, ScrollHit, TabDragKind, TabDragState, TermWindowNotif,
+    UIItem, UIItemType, TMB,
 };
 use ::window::{
     CursorIcon, MouseButtons as WMB, MouseEvent, MouseEventKind as WMEK, MousePress,
@@ -96,6 +98,204 @@ pub(crate) fn tab_drag_target_slot(slots: &[TabSlot], cur_pos: usize, visual_min
     target
 }
 
+/// Ordered visual items inside the `Normal` tab bar zone, used for
+/// Chrome-style horizontal tab drag (enter/leave expanded groups, reorder
+/// within groups, and skip over collapsed group chips intact).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NormalVisualItem {
+    UngroupedTab {
+        tab_idx: usize,
+        min_x: f32,
+        max_x: f32,
+    },
+    ExpandedChip {
+        group_id: String,
+        first_tab_idx: usize,
+        min_x: f32,
+        max_x: f32,
+    },
+    GroupedTab {
+        tab_idx: usize,
+        group_id: String,
+        min_x: f32,
+        max_x: f32,
+    },
+    CollapsedChip {
+        group_id: String,
+        first_tab_idx: usize,
+        last_tab_idx: usize,
+        min_x: f32,
+        max_x: f32,
+    },
+}
+
+/// Decide the next single Chrome-style placement `(dest_tab_idx, new_group_id)`
+/// for a dragged Normal-zone tab given its clamped `[visual_min, visual_max]`.
+/// Returns `None` when no transition threshold is crossed.
+pub(crate) fn chrome_tab_drag_decision(
+    items: &[NormalVisualItem],
+    cur_tab_idx: usize,
+    visual_min: f32,
+    visual_max: f32,
+    hysteresis_px: f32,
+) -> Option<(usize, Option<String>)> {
+    let cur_pos = items.iter().position(|item| match item {
+        NormalVisualItem::UngroupedTab { tab_idx, .. }
+        | NormalVisualItem::GroupedTab { tab_idx, .. } => *tab_idx == cur_tab_idx,
+        _ => false,
+    })?;
+    let (cur_min_x, cur_max_x, cur_gid) = match &items[cur_pos] {
+        NormalVisualItem::UngroupedTab { min_x, max_x, .. } => (*min_x, *max_x, None),
+        NormalVisualItem::GroupedTab {
+            min_x,
+            max_x,
+            group_id,
+            ..
+        } => (*min_x, *max_x, Some(group_id.as_str())),
+        _ => return None,
+    };
+    let cur_w = (cur_max_x - cur_min_x).max(0.0);
+    let hyst = hysteresis_px.min(cur_w * 0.38).max(8.0);
+
+    // Check rightward motion first when pointer shifted right of current slot.
+    if visual_min > cur_min_x + 0.5 {
+        let next = items.get(cur_pos + 1);
+        match (cur_gid, next) {
+            (
+                Some(gid),
+                Some(NormalVisualItem::GroupedTab {
+                    tab_idx: next_idx,
+                    group_id: next_gid,
+                    min_x,
+                    max_x,
+                }),
+            ) if next_gid == gid => {
+                if visual_max > (*min_x + *max_x) * 0.5 {
+                    return Some((*next_idx, Some(gid.to_string())));
+                }
+            }
+            (Some(_gid), _) => {
+                // Rightmost tab of a group: pulling right past hysteresis pops out of the group in-place.
+                if visual_min >= cur_min_x + hyst {
+                    return Some((cur_tab_idx, None));
+                }
+            }
+            (
+                None,
+                Some(NormalVisualItem::UngroupedTab {
+                    tab_idx: next_idx,
+                    min_x,
+                    max_x,
+                }),
+            ) => {
+                if visual_max > (*min_x + *max_x) * 0.5 {
+                    return Some((*next_idx, None));
+                }
+            }
+            (
+                None,
+                Some(NormalVisualItem::ExpandedChip {
+                    group_id,
+                    min_x,
+                    max_x,
+                    ..
+                }),
+            ) => {
+                if visual_max > (*min_x + *max_x) * 0.5 {
+                    return Some((cur_tab_idx, Some(group_id.clone())));
+                }
+            }
+            (
+                None,
+                Some(NormalVisualItem::CollapsedChip {
+                    last_tab_idx,
+                    min_x,
+                    max_x,
+                    ..
+                }),
+            ) => {
+                if visual_max > (*min_x + *max_x) * 0.5 {
+                    return Some((*last_tab_idx, None));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Check leftward motion when pointer shifted left of current slot.
+    if visual_min < cur_min_x - 0.5 && cur_pos > 0 {
+        let prev = &items[cur_pos - 1];
+        match (cur_gid, prev) {
+            (
+                Some(gid),
+                NormalVisualItem::GroupedTab {
+                    tab_idx: prev_idx,
+                    group_id: prev_gid,
+                    min_x,
+                    max_x,
+                },
+            ) if prev_gid == gid => {
+                if visual_min < (*min_x + *max_x) * 0.5 {
+                    return Some((*prev_idx, Some(gid.to_string())));
+                }
+            }
+            (
+                Some(gid),
+                NormalVisualItem::ExpandedChip {
+                    group_id: chip_gid,
+                    min_x,
+                    max_x,
+                    ..
+                },
+            ) if chip_gid == gid => {
+                // Leftmost tab of a group: pulling left past its chip's midpoint pops out of the group.
+                if visual_min < (*min_x + *max_x) * 0.5 {
+                    return Some((cur_tab_idx, None));
+                }
+            }
+            (
+                None,
+                NormalVisualItem::UngroupedTab {
+                    tab_idx: prev_idx,
+                    min_x,
+                    max_x,
+                },
+            ) => {
+                if visual_min < (*min_x + *max_x) * 0.5 {
+                    return Some((*prev_idx, None));
+                }
+            }
+            (
+                None,
+                NormalVisualItem::GroupedTab {
+                    group_id, max_x, ..
+                },
+            ) => {
+                // Entering an expanded group from its right edge with hysteresis.
+                if visual_min <= *max_x - hyst {
+                    return Some((cur_tab_idx, Some(group_id.clone())));
+                }
+            }
+            (
+                None,
+                NormalVisualItem::CollapsedChip {
+                    first_tab_idx,
+                    min_x,
+                    max_x,
+                    ..
+                },
+            ) => {
+                if visual_min < (*min_x + *max_x) * 0.5 {
+                    return Some((*first_tab_idx, None));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
 impl super::TermWindow {
     fn resolve_ui_item(&self, event: &MouseEvent) -> Option<UIItem> {
         let x = event.coords.x;
@@ -125,6 +325,9 @@ impl super::TermWindow {
             UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })
             | UIItemType::CloseTab(tab_idx) => {
                 self.hover_tab_for_tooltip(tab_idx);
+            }
+            UIItemType::TabBar(TabBarItem::TabGroup { group_idx }) => {
+                self.hover_group_for_tooltip(group_idx);
             }
             UIItemType::TabBar(_)
             | UIItemType::AboveScrollThumb
@@ -411,19 +614,50 @@ impl super::TermWindow {
         let Some(drag) = self.tab_drag.take() else {
             return;
         };
-        if drag.active {
-            let mux = Mux::get();
+        if !drag.active {
+            // Left-click (without drag) on a group header chip toggles collapse/expand.
+            if let TabDragKind::Group { group_id, .. } = drag.kind {
+                let toggle_res = {
+                    let mux = Mux::get();
+                    let cur_collapsed = mux
+                        .get_window(self.mux_window_id)
+                        .and_then(|w| w.get_group(&group_id))
+                        .map(|g| g.collapsed);
+                    cur_collapsed.map(|was_collapsed| {
+                        let next = !was_collapsed;
+                        let ok = mux
+                            .set_tab_group_collapsed(self.mux_window_id, &group_id, next)
+                            .unwrap_or(false);
+                        (next, ok)
+                    })
+                };
+                if let Some((want_collapsed, applied)) = toggle_res {
+                    if want_collapsed && !applied {
+                        self.do_tab_bar_group_collapse_refused(&group_id);
+                    } else {
+                        self.update_title();
+                        self.update_scrollbar();
+                        context.invalidate();
+                    }
+                }
+            }
+            return;
+        }
+
+        let mux = Mux::get();
+        if let TabDragKind::Tab { tab_id, .. } = &drag.kind {
             if mux
-                .get_tab(drag.tab_id)
+                .get_tab(*tab_id)
                 .is_some_and(|tab| tab.get_zone() == mux::tab::TabZone::Pinned)
             {
                 mux.sync_pinned_tabs_in_window(self.mux_window_id);
             }
-            self.last_ui_item = None;
-            context.set_cursor(Some(CursorIcon::Default));
-            self.update_title_post_status();
-            context.invalidate();
         }
+        mux.schedule_live_session_sync();
+        self.last_ui_item = None;
+        context.set_cursor(Some(CursorIcon::Default));
+        self.update_title_post_status();
+        context.invalidate();
     }
 
     pub(crate) fn cancel_tab_drag(&mut self, context: &dyn WindowOps) -> bool {
@@ -436,26 +670,115 @@ impl super::TermWindow {
         self.current_mouse_capture = None;
         self.last_ui_item = None;
 
-        let restore = {
-            let mux = Mux::get();
-            mux.get_window(self.mux_window_id).and_then(|window| {
-                let count = window.count_tabs();
-                if count == 0 {
-                    return None;
-                }
-                let cur_idx = window.get_tab_idx_for_id(drag.tab_id)?;
-                let target_idx = drag.origin_idx.min(count - 1);
-                (cur_idx != target_idx).then_some((cur_idx, target_idx))
-            })
-        };
-        if let Some((cur_idx, target_idx)) = restore {
-            let _ = self.move_tab_to_idx(cur_idx, target_idx);
+        match drag.kind {
+            TabDragKind::Tab {
+                tab_id,
+                origin_idx,
+                origin_group,
+            } => {
+                let mux = Mux::get();
+                if let Some(mut window) = mux.get_window_mut(self.mux_window_id) {
+                    window.restore_drag_origin(tab_id, origin_idx, origin_group);
+                };
+            }
+            TabDragKind::Group {
+                group_id,
+                origin_unit_pos,
+            } => {
+                let mux = Mux::get();
+                if let Some(mut window) = mux.get_window_mut(self.mux_window_id) {
+                    window.move_group_to_unit_pos(&group_id, origin_unit_pos);
+                };
+            }
         }
 
         context.set_cursor(Some(CursorIcon::Default));
         self.update_title_post_status();
         context.invalidate();
         true
+    }
+
+    fn normal_visual_items_for_drag(&mut self) -> Vec<NormalVisualItem> {
+        let mut out = Vec::new();
+        let tab_slots = self.tab_slots_for_drag();
+        let chip_slots = if self.config.use_fancy_tab_bar {
+            self.fancy_tab_bar
+                .as_ref()
+                .map(collect_fancy_group_chips)
+                .unwrap_or_default()
+        } else {
+            self.ui_items
+                .iter()
+                .filter_map(|item| match item.item_type {
+                    UIItemType::TabBar(TabBarItem::TabGroup { group_idx }) if item.width > 0 => {
+                        Some(
+                            crate::termwindow::render::fancy_tab_bar::GroupChipSlot {
+                                group_idx,
+                                min_x: item.x as f32,
+                                max_x: (item.x + item.width) as f32,
+                            },
+                        )
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let groups = self.tab_bar.groups().to_vec();
+        let tab_slot_map: std::collections::HashMap<usize, TabSlot> =
+            tab_slots.into_iter().map(|s| (s.tab_idx, s)).collect();
+        let chip_slot_map: std::collections::HashMap<usize, (f32, f32)> = chip_slots
+            .into_iter()
+            .map(|c| (c.group_idx, (c.min_x, c.max_x)))
+            .collect();
+
+        for entry in self.tab_bar.items() {
+            match entry.item {
+                TabBarItem::TabGroup { group_idx } => {
+                    if let (Some(grp), Some(&(min_x, max_x))) =
+                        (groups.get(group_idx), chip_slot_map.get(&group_idx))
+                    {
+                        if grp.collapsed {
+                            out.push(NormalVisualItem::CollapsedChip {
+                                group_id: grp.id.clone(),
+                                first_tab_idx: grp.first_tab_idx,
+                                last_tab_idx: grp.last_tab_idx,
+                                min_x,
+                                max_x,
+                            });
+                        } else {
+                            out.push(NormalVisualItem::ExpandedChip {
+                                group_id: grp.id.clone(),
+                                first_tab_idx: grp.first_tab_idx,
+                                min_x,
+                                max_x,
+                            });
+                        }
+                    }
+                }
+                TabBarItem::Tab { tab_idx, .. } if entry.zone == mux::tab::TabZone::Normal => {
+                    if let Some(slot) = tab_slot_map.get(&tab_idx) {
+                        if let Some(g_idx) = entry.group_idx {
+                            if let Some(grp) = groups.get(g_idx) {
+                                out.push(NormalVisualItem::GroupedTab {
+                                    tab_idx,
+                                    group_id: grp.id.clone(),
+                                    min_x: slot.min_x,
+                                    max_x: slot.max_x,
+                                });
+                                continue;
+                            }
+                        }
+                        out.push(NormalVisualItem::UngroupedTab {
+                            tab_idx,
+                            min_x: slot.min_x,
+                            max_x: slot.max_x,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     fn drag_tab(&mut self, event: MouseEvent, context: &dyn WindowOps) {
@@ -468,7 +791,7 @@ impl super::TermWindow {
         }
 
         let current_x = event.coords.x as f32;
-        let (tab_id, grab_offset_x, just_activated) = {
+        let (drag_kind, grab_offset_x, just_activated) = {
             let Some(drag) = self.tab_drag.as_mut() else {
                 return;
             };
@@ -482,24 +805,7 @@ impl super::TermWindow {
                 drag.active = true;
                 just_activated = true;
             }
-            (drag.tab_id, drag.grab_offset_x, just_activated)
-        };
-
-        let drag_zone_info = {
-            let mux = Mux::get();
-            mux.get_window(self.mux_window_id).and_then(|window| {
-                if window.count_tabs() <= 1 {
-                    return None;
-                }
-                let idx = window.get_tab_idx_for_id(tab_id)?;
-                let zone = window.get_tab_at_idx(idx)?.get_zone();
-                let (start, end) = window.zone_bounds(zone);
-                Some((idx, start, end))
-            })
-        };
-        let Some((cur_idx, zone_start, zone_end)) = drag_zone_info else {
-            self.finish_tab_drag(context);
-            return;
+            (drag.kind.clone(), drag.grab_offset_x, just_activated)
         };
 
         if just_activated {
@@ -507,15 +813,193 @@ impl super::TermWindow {
             self.update_title_post_status();
         }
 
-        let mut slots = self.tab_slots_for_drag();
-        slots.retain(|slot| slot.tab_idx >= zone_start && slot.tab_idx < zone_end);
-        if let Some(cur_pos) = slots.iter().position(|slot| slot.tab_idx == cur_idx) {
-            if let Some(visual_min) = tab_drag_visual_min(&slots, cur_pos, current_x, grab_offset_x)
-            {
-                let target_pos = tab_drag_target_slot(&slots, cur_pos, visual_min);
-                if target_pos != cur_pos {
-                    let target_idx = slots[target_pos].tab_idx;
-                    let _ = self.move_tab_to_idx(cur_idx, target_idx);
+        match drag_kind {
+            TabDragKind::Tab { tab_id, .. } => {
+                let drag_zone_info = {
+                    let mux = Mux::get();
+                    mux.get_window(self.mux_window_id).and_then(|window| {
+                        let idx = window.get_tab_idx_for_id(tab_id)?;
+                        let zone = window.get_tab_at_idx(idx)?.get_zone();
+                        let (start, end) = window.zone_bounds(zone);
+                        let has_groups = !window.ordered_groups().is_empty();
+                        if window.count_tabs() <= 1 && !has_groups {
+                            return None;
+                        }
+                        Some((idx, zone, start, end, has_groups))
+                    })
+                };
+                let Some((cur_idx, zone, zone_start, zone_end, has_groups)) = drag_zone_info else {
+                    self.finish_tab_drag(context);
+                    return;
+                };
+
+                if zone == mux::tab::TabZone::Normal && has_groups {
+                    let items = self.normal_visual_items_for_drag();
+                    let cur_item = items.iter().find(|it| match it {
+                        NormalVisualItem::UngroupedTab { tab_idx, .. }
+                        | NormalVisualItem::GroupedTab { tab_idx, .. } => *tab_idx == cur_idx,
+                        _ => false,
+                    });
+                    if let Some(cur) = cur_item {
+                        let (cur_min, cur_max) = match cur {
+                            NormalVisualItem::UngroupedTab { min_x, max_x, .. }
+                            | NormalVisualItem::GroupedTab { min_x, max_x, .. } => (*min_x, *max_x),
+                            _ => (0.0, 0.0),
+                        };
+                        let strip_min = items
+                            .first()
+                            .map(|it| match it {
+                                NormalVisualItem::UngroupedTab { min_x, .. }
+                                | NormalVisualItem::ExpandedChip { min_x, .. }
+                                | NormalVisualItem::GroupedTab { min_x, .. }
+                                | NormalVisualItem::CollapsedChip { min_x, .. } => *min_x,
+                            })
+                            .unwrap_or(cur_min);
+                        let strip_max = items
+                            .last()
+                            .map(|it| match it {
+                                NormalVisualItem::UngroupedTab { max_x, .. }
+                                | NormalVisualItem::ExpandedChip { max_x, .. }
+                                | NormalVisualItem::GroupedTab { max_x, .. }
+                                | NormalVisualItem::CollapsedChip { max_x, .. } => *max_x,
+                            })
+                            .unwrap_or(cur_max);
+                        let drag_w = (cur_max - cur_min).max(0.0);
+                        let clamped_grab = grab_offset_x.clamp(0.0, drag_w);
+                        let max_min = (strip_max - drag_w).max(strip_min);
+                        let visual_min = (current_x - clamped_grab).clamp(strip_min, max_min);
+                        let visual_max = visual_min + drag_w;
+                        let scale = (self.dimensions.dpi as f32 / 96.0).max(1.0);
+                        let hyst = (24.0 * scale).round();
+
+                        if let Some((dest_idx, new_gid)) = chrome_tab_drag_decision(
+                            &items,
+                            cur_idx,
+                            visual_min,
+                            visual_max,
+                            hyst,
+                        ) {
+                            let changed = {
+                                let mux = Mux::get();
+                                mux.get_window_mut(self.mux_window_id)
+                                    .is_some_and(|mut w| w.drag_place_tab(tab_id, dest_idx, new_gid))
+                            };
+                            if changed {
+                                self.update_title();
+                                self.update_scrollbar();
+                            }
+                        }
+                    }
+                } else {
+                    let mut slots = self.tab_slots_for_drag();
+                    slots.retain(|slot| slot.tab_idx >= zone_start && slot.tab_idx < zone_end);
+                    if let Some(cur_pos) = slots.iter().position(|slot| slot.tab_idx == cur_idx) {
+                        if let Some(visual_min) =
+                            tab_drag_visual_min(&slots, cur_pos, current_x, grab_offset_x)
+                        {
+                            let target_pos = tab_drag_target_slot(&slots, cur_pos, visual_min);
+                            if target_pos != cur_pos {
+                                let target_idx = slots[target_pos].tab_idx;
+                                let _ = self.move_tab_to_idx(cur_idx, target_idx);
+                            }
+                        }
+                    }
+                }
+            }
+            TabDragKind::Group { group_id, .. } => {
+                // Build atomic visual slots for Normal units (ungrouped tabs + whole groups).
+                let items = self.normal_visual_items_for_drag();
+                let mut unit_slots: Vec<TabSlot> = Vec::new();
+                let mut cur_unit_pos: Option<usize> = None;
+                let mut i = 0;
+                while i < items.len() {
+                    match &items[i] {
+                        NormalVisualItem::UngroupedTab { min_x, max_x, .. } => {
+                            unit_slots.push(TabSlot {
+                                tab_idx: unit_slots.len(),
+                                min_x: *min_x,
+                                max_x: *max_x,
+                            });
+                            i += 1;
+                        }
+                        NormalVisualItem::CollapsedChip {
+                            group_id: gid,
+                            min_x,
+                            max_x,
+                            ..
+                        } => {
+                            let pos = unit_slots.len();
+                            if gid == &group_id {
+                                cur_unit_pos = Some(pos);
+                            }
+                            unit_slots.push(TabSlot {
+                                tab_idx: pos,
+                                min_x: *min_x,
+                                max_x: *max_x,
+                            });
+                            i += 1;
+                        }
+                        NormalVisualItem::ExpandedChip {
+                            group_id: gid,
+                            min_x,
+                            max_x,
+                            ..
+                        } => {
+                            let pos = unit_slots.len();
+                            if gid == &group_id {
+                                cur_unit_pos = Some(pos);
+                            }
+                            let b_min = *min_x;
+                            let mut b_max = *max_x;
+                            i += 1;
+                            while i < items.len() {
+                                if let NormalVisualItem::GroupedTab {
+                                    group_id: tgid,
+                                    max_x: tmax,
+                                    ..
+                                } = &items[i]
+                                {
+                                    if tgid == gid {
+                                        b_max = b_max.max(*tmax);
+                                        i += 1;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            unit_slots.push(TabSlot {
+                                tab_idx: pos,
+                                min_x: b_min,
+                                max_x: b_max,
+                            });
+                        }
+                        NormalVisualItem::GroupedTab { min_x, max_x, .. } => {
+                            unit_slots.push(TabSlot {
+                                tab_idx: unit_slots.len(),
+                                min_x: *min_x,
+                                max_x: *max_x,
+                            });
+                            i += 1;
+                        }
+                    }
+                }
+                if let Some(cur_pos) = cur_unit_pos {
+                    if let Some(visual_min) =
+                        tab_drag_visual_min(&unit_slots, cur_pos, current_x, grab_offset_x)
+                    {
+                        let target_pos = tab_drag_target_slot(&unit_slots, cur_pos, visual_min);
+                        if target_pos != cur_pos {
+                            let changed = {
+                                let mux = Mux::get();
+                                mux.get_window_mut(self.mux_window_id)
+                                    .is_some_and(|mut w| w.move_group_to_unit_pos(&group_id, target_pos))
+                            };
+                            if changed {
+                                self.update_title();
+                                self.update_scrollbar();
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -778,6 +1262,79 @@ impl super::TermWindow {
         .detach();
     }
 
+    fn do_tab_bar_group_click(&mut self, group_idx: usize, button: MousePress) {
+        let pane = match self.get_active_pane_or_overlay() {
+            Some(pane) => pane,
+            None => return,
+        };
+        let Some(grp_entry) = self.tab_bar.group(group_idx) else {
+            return;
+        };
+        let group_id = grp_entry.id.clone();
+        let group_info = {
+            let mux = Mux::get();
+            mux.get_window(self.mux_window_id)
+                .and_then(|w| w.get_group(&group_id).map(|g| (g, w.group_tab_ids(&group_id).len())))
+        };
+        let Some((group, tab_count)) = group_info else {
+            return;
+        };
+
+        async fn dispatch_group_click(
+            lua: Option<Rc<mlua::Lua>>,
+            window: GuiWin,
+            pane: MuxPane,
+            group: mux::tab::TabGroup,
+            tab_count: usize,
+            button: MousePress,
+        ) -> anyhow::Result<()> {
+            if let Some(lua) = lua {
+                let tbl = lua.create_table()?;
+                tbl.set("id", group.id)?;
+                tbl.set("title", group.title)?;
+                tbl.set("color", group.color)?;
+                tbl.set("collapsed", group.collapsed)?;
+                tbl.set("tab_count", tab_count)?;
+                let args = lua.pack_multi((window, pane, tbl, format!("{button:?}")))?;
+                config::lua::emit_event(&lua, ("tab-bar-group-click".to_string(), args))
+                    .await
+                    .map_err(|e| {
+                        log::error!("while processing tab-bar-group-click event: {:#}", e);
+                        e
+                    })?;
+            }
+            Ok(())
+        }
+        let window = GuiWin::new(self);
+        let pane = MuxPane(pane.pane_id());
+        promise::spawn::spawn(config::with_lua_config_on_main_thread(move |lua| {
+            dispatch_group_click(lua, window, pane, group, tab_count, button)
+        }))
+        .detach();
+    }
+
+    fn do_tab_bar_group_collapse_refused(&mut self, group_id: &str) {
+        let pane = match self.get_active_pane_or_overlay() {
+            Some(pane) => pane,
+            None => return,
+        };
+        let group_id = group_id.to_string();
+        let window = GuiWin::new(self);
+        let pane = MuxPane(pane.pane_id());
+        promise::spawn::spawn(config::with_lua_config_on_main_thread(move |lua| async move {
+            if let Some(lua) = lua {
+                let args = lua.pack_multi((window, pane, group_id))?;
+                let _ = config::lua::emit_event(
+                    &lua,
+                    ("tab-bar-group-collapse-refused".to_string(), args),
+                )
+                .await;
+            }
+            Ok(())
+        }))
+        .detach();
+    }
+
     pub fn mouse_event_tab_bar(
         &mut self,
         item: TabBarItem,
@@ -804,28 +1361,71 @@ impl super::TermWindow {
                         mux.get_window(self.mux_window_id).and_then(|window| {
                             let count = window.count_tabs();
                             let tab_id = window.get_tab_at_idx(tab_idx)?.tab_id();
-                            Some((tab_id, count))
+                            let origin_group = window.tab_group_at_idx(tab_idx);
+                            let has_groups = !window.ordered_groups().is_empty();
+                            Some((tab_id, count, origin_group, has_groups))
                         })
                     };
 
                     self.activate_tab(tab_idx as isize).ok();
 
-                    if let Some((tab_id, count)) = tab_info {
-                        if count > 1 {
+                    if let Some((tab_id, count, origin_group, has_groups)) = tab_info {
+                        if count > 1 || has_groups {
                             let press_x = event.coords.x as f32;
                             let (min_x, width) = match tab_slot {
                                 Some(slot) => (slot.min_x, (slot.max_x - slot.min_x).max(0.0)),
                                 None => (ui_item.x as f32, ui_item.width as f32),
                             };
                             self.tab_drag = Some(TabDragState {
-                                tab_id,
-                                origin_idx: tab_idx,
+                                kind: TabDragKind::Tab {
+                                    tab_id,
+                                    origin_idx: tab_idx,
+                                    origin_group,
+                                },
                                 press_x,
                                 current_x: press_x,
                                 grab_offset_x: (press_x - min_x).clamp(0.0, width),
                                 active: false,
                             });
                         }
+                    }
+                }
+                TabBarItem::TabGroup { group_idx } => {
+                    if let Some(grp) = self.tab_bar.group(group_idx).cloned() {
+                        let chip_min_x = if self.config.use_fancy_tab_bar {
+                            self.fancy_tab_bar
+                                .as_ref()
+                                .and_then(|computed| {
+                                    collect_fancy_group_chips(computed)
+                                        .into_iter()
+                                        .find(|c| c.group_idx == group_idx)
+                                        .map(|c| c.min_x)
+                                })
+                                .unwrap_or(ui_item.x as f32)
+                        } else {
+                            ui_item.x as f32
+                        };
+                        let origin_unit_pos = {
+                            let mux = Mux::get();
+                            mux.get_window(self.mux_window_id)
+                                .and_then(|w| {
+                                    w.normal_units().iter().position(|u| {
+                                        matches!(u, mux::window::NormalUnit::Group(g) if g == &grp.id)
+                                    })
+                                })
+                                .unwrap_or(0)
+                        };
+                        let press_x = event.coords.x as f32;
+                        self.tab_drag = Some(TabDragState {
+                            kind: TabDragKind::Group {
+                                group_id: grp.id,
+                                origin_unit_pos,
+                            },
+                            press_x,
+                            current_x: press_x,
+                            grab_offset_x: (press_x - chip_min_x).max(0.0),
+                            active: false,
+                        });
                     }
                 }
                 TabBarItem::NewTabButton { .. } => {
@@ -884,7 +1484,8 @@ impl super::TermWindow {
                     TabBarItem::NewTabButton { .. } => {
                         self.do_new_tab_button_click(MousePress::Middle);
                     }
-                    TabBarItem::None
+                    TabBarItem::TabGroup { .. }
+                    | TabBarItem::None
                     | TabBarItem::LeftStatus
                     | TabBarItem::RightStatus
                     | TabBarItem::WindowButton(_) => {}
@@ -895,6 +1496,9 @@ impl super::TermWindow {
                 match item {
                     TabBarItem::Tab { tab_idx, .. } => {
                         self.do_tab_bar_tab_click(tab_idx, MousePress::Right);
+                    }
+                    TabBarItem::TabGroup { group_idx } => {
+                        self.do_tab_bar_group_click(group_idx, MousePress::Right);
                     }
                     TabBarItem::NewTabButton { .. } => {
                         self.do_new_tab_button_click(MousePress::Right);
@@ -923,6 +1527,9 @@ impl super::TermWindow {
                 }
                 TabBarItem::Tab { tab_idx, .. } => {
                     self.hover_tab_for_tooltip(tab_idx);
+                }
+                TabBarItem::TabGroup { group_idx } => {
+                    self.hover_group_for_tooltip(group_idx);
                 }
                 TabBarItem::WindowButton(_) | TabBarItem::NewTabButton { .. } => {
                     self.dismiss_tab_tooltip();
@@ -1538,5 +2145,43 @@ mod tab_drag_tests {
         assert_eq!(tab_drag_target_slot(&single, 0, 10.0), 0);
         assert_eq!(tab_drag_target_slot(&[], 0, 10.0), 0);
         assert_eq!(tab_drag_target_slot(&single, 5, 10.0), 5);
+    }
+
+    #[test]
+    fn chrome_tab_drag_enters_exits_and_skips_collapsed_groups_without_jitter() {
+        // Layout: [U0: 0..100] [ChipG1: 106..146] [G1_t1: 146..246] [G1_t2: 246..346] [U3: 352..452] [CollapsedG2: 458..518 (tabs 4..=5)]
+        let items = vec![
+            NormalVisualItem::UngroupedTab { tab_idx: 0, min_x: 0.0, max_x: 100.0 },
+            NormalVisualItem::ExpandedChip { group_id: "g1".into(), first_tab_idx: 1, min_x: 106.0, max_x: 146.0 },
+            NormalVisualItem::GroupedTab { tab_idx: 1, group_id: "g1".into(), min_x: 146.0, max_x: 246.0 },
+            NormalVisualItem::GroupedTab { tab_idx: 2, group_id: "g1".into(), min_x: 246.0, max_x: 346.0 },
+            NormalVisualItem::UngroupedTab { tab_idx: 3, min_x: 352.0, max_x: 452.0 },
+            NormalVisualItem::CollapsedChip { group_id: "g2".into(), first_tab_idx: 4, last_tab_idx: 5, min_x: 458.0, max_x: 518.0 },
+        ];
+        // Drag U0 right across ChipG1 midpoint (126): enters g1.
+        assert_eq!(chrome_tab_drag_decision(&items, 0, 20.0, 120.0, 24.0), None);
+        assert_eq!(
+            chrome_tab_drag_decision(&items, 0, 27.0, 127.0, 24.0),
+            Some((0, Some("g1".to_string())))
+        );
+
+        // Drag G1_t1 left across ChipG1 midpoint (126): exits g1 to left of chip.
+        assert_eq!(chrome_tab_drag_decision(&items, 1, 130.0, 230.0, 24.0), None);
+        assert_eq!(chrome_tab_drag_decision(&items, 1, 125.0, 225.0, 24.0), Some((1, None)));
+
+        // Drag G1_t2 right past hysteresis (246 + 24 = 270): exits g1 in-place without jitter.
+        assert_eq!(chrome_tab_drag_decision(&items, 2, 265.0, 365.0, 24.0), None);
+        assert_eq!(chrome_tab_drag_decision(&items, 2, 270.0, 370.0, 24.0), Some((2, None)));
+
+        // Drag U3 left into G1_t2 with hysteresis (346 - 24 = 322): enters g1 at right edge.
+        assert_eq!(chrome_tab_drag_decision(&items, 3, 330.0, 430.0, 24.0), None);
+        assert_eq!(
+            chrome_tab_drag_decision(&items, 3, 322.0, 422.0, 24.0),
+            Some((3, Some("g1".to_string())))
+        );
+
+        // Drag U3 right across CollapsedG2 midpoint (488): skips entire collapsed group intact (to idx 5, ungrouped).
+        assert_eq!(chrome_tab_drag_decision(&items, 3, 385.0, 485.0, 24.0), None);
+        assert_eq!(chrome_tab_drag_decision(&items, 3, 389.0, 489.0, 24.0), Some((5, None)));
     }
 }

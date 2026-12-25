@@ -1,16 +1,20 @@
 use crate::color::LinearRgba;
 use crate::customglyph::*;
 use crate::quad::QuadTrait;
-use crate::tabbar::{fancy_tab_metrics, parse_status_text, FancyTabMetrics, TabBarItem, TabEntry};
+use crate::tabbar::{
+    fancy_tab_metrics, group_chip_contrast_fg, parse_status_text, FancyTabMetrics, TabBarItem,
+    TabEntry,
+};
 use crate::termwindow::box_model::*;
-use crate::termwindow::mouseevent::{tab_drag_visual_min, TabSlot};
+use crate::termwindow::mouseevent::TabSlot;
 use crate::termwindow::render::corners::*;
 
 use crate::termwindow::render::window_buttons::window_button_element;
-use crate::termwindow::{RenderState, UIItem, UIItemType};
+use crate::termwindow::{RenderState, TabDragKind, UIItem, UIItemType};
 use crate::utilsprites::RenderMetrics;
 use config::{Dimension, DimensionContext, TabBarColors};
 use mux::Mux;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wezterm_font::{ClearShapeCache, LoadedFont};
 use wezterm_term::color::{ColorAttribute, ColorPalette};
@@ -603,31 +607,122 @@ fn tab_bar_decorations(bar: RectF, tabs: &[TabGeom], style: &DecoStyle) -> Vec<D
     base
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GroupChipSlot {
+    pub group_idx: usize,
+    pub min_x: f32,
+    pub max_x: f32,
+}
+
+#[derive(Debug, Clone)]
+enum FancyDragVisual {
+    Tab {
+        tab_idx: usize,
+        dx: f32,
+    },
+    Group {
+        group_idx: usize,
+        member_tabs: HashSet<usize>,
+        dx: f32,
+    },
+}
+
+/// Geometry of a continuous far-edge accent bar spanning an expanded tab group
+/// (from the group header chip to its rightmost visible member tab).
+fn group_rail_rect(bar: RectF, min_x: f32, max_x: f32, at_bottom: bool, scale: f32) -> RectF {
+    let rail_h = (2.5 * scale).round().max(2.);
+    let y = if at_bottom {
+        bar.max_y() - rail_h
+    } else {
+        bar.min_y()
+    };
+    euclid::rect(min_x, y, (max_x - min_x).max(0.), rail_h)
+}
+
 fn collect_tab_geoms(
     element: &ComputedElement,
-    dragged_idx: Option<usize>,
-    info: &dyn Fn(usize) -> (bool, Option<LinearRgba>),
+    dragged_tab: Option<usize>,
+    dragged_group: Option<usize>,
+    tab_info: &dyn Fn(usize) -> (bool, Option<LinearRgba>, Option<usize>),
+    group_info: &dyn Fn(usize) -> Option<(bool, LinearRgba, bool)>,
     fill: &dyn Fn(&ComputedElement) -> Option<LinearRgba>,
-    out: &mut Vec<TabGeom>,
+    out_tabs: &mut Vec<TabGeom>,
+    group_spans: &mut HashMap<usize, (f32, f32, LinearRgba, bool)>,
 ) {
-    if let Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx, active })) = &element.item_type {
-        // The first match is the tab itself; its right-floated suffix reuses
-        // the same item type, so do not descend any further.
-        let (waiting, accent) = info(*tab_idx);
-        out.push(TabGeom {
-            active: *active,
-            waiting,
-            dragged: dragged_idx == Some(*tab_idx),
-            rect: element.border_rect,
-            corners: CornerSizes::from_pixel(element.border_corners.as_ref()),
-            fill: fill(element),
-            accent,
-        });
-        return;
+    match &element.item_type {
+        Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx, active })) => {
+            // The first match is the tab itself; its right-floated suffix reuses
+            // the same item type, so do not descend any further.
+            let (waiting, accent, group_idx) = tab_info(*tab_idx);
+            let dragged = dragged_tab == Some(*tab_idx)
+                || (group_idx.is_some() && group_idx == dragged_group);
+            out_tabs.push(TabGeom {
+                active: *active,
+                waiting,
+                dragged,
+                rect: element.border_rect,
+                corners: CornerSizes::from_pixel(element.border_corners.as_ref()),
+                fill: fill(element),
+                accent,
+            });
+            if let Some(g_idx) = group_idx {
+                if let Some((_waiting, color, collapsed)) = group_info(g_idx) {
+                    if !collapsed {
+                        let entry = group_spans.entry(g_idx).or_insert((
+                            element.border_rect.min_x(),
+                            element.border_rect.max_x(),
+                            color,
+                            dragged_group == Some(g_idx),
+                        ));
+                        entry.0 = entry.0.min(element.border_rect.min_x());
+                        entry.1 = entry.1.max(element.border_rect.max_x());
+                    }
+                }
+            }
+            return;
+        }
+        Some(UIItemType::TabBar(TabBarItem::TabGroup { group_idx })) => {
+            if let Some((waiting, color, collapsed)) = group_info(*group_idx) {
+                let dragged = dragged_group == Some(*group_idx);
+                if collapsed && waiting {
+                    // Collapsed group chip with waiting agent gets the same
+                    // waiting ring / lamp / glow as a waiting tab.
+                    out_tabs.push(TabGeom {
+                        active: false,
+                        waiting: true,
+                        dragged,
+                        rect: element.border_rect,
+                        corners: CornerSizes::from_pixel(element.border_corners.as_ref()),
+                        fill: fill(element),
+                        accent: None,
+                    });
+                } else if !collapsed {
+                    let entry = group_spans.entry(*group_idx).or_insert((
+                        element.border_rect.min_x(),
+                        element.border_rect.max_x(),
+                        color,
+                        dragged,
+                    ));
+                    entry.0 = entry.0.min(element.border_rect.min_x());
+                    entry.1 = entry.1.max(element.border_rect.max_x());
+                }
+            }
+            return;
+        }
+        _ => {}
     }
     if let ComputedElementContent::Children(kids) = &element.content {
         for kid in kids {
-            collect_tab_geoms(kid, dragged_idx, info, fill, out);
+            collect_tab_geoms(
+                kid,
+                dragged_tab,
+                dragged_group,
+                tab_info,
+                group_info,
+                fill,
+                out_tabs,
+                group_spans,
+            );
         }
     }
 }
@@ -637,6 +732,27 @@ pub(crate) fn collect_fancy_tab_slots(element: &ComputedElement) -> Vec<TabSlot>
         if let Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })) = &element.item_type {
             out.push(TabSlot {
                 tab_idx: *tab_idx,
+                min_x: element.border_rect.min_x(),
+                max_x: element.border_rect.max_x(),
+            });
+            return;
+        }
+        if let ComputedElementContent::Children(kids) = &element.content {
+            for kid in kids {
+                walk(kid, out);
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(element, &mut out);
+    out
+}
+
+pub(crate) fn collect_fancy_group_chips(element: &ComputedElement) -> Vec<GroupChipSlot> {
+    fn walk(element: &ComputedElement, out: &mut Vec<GroupChipSlot>) {
+        if let Some(UIItemType::TabBar(TabBarItem::TabGroup { group_idx })) = &element.item_type {
+            out.push(GroupChipSlot {
+                group_idx: *group_idx,
                 min_x: element.border_rect.min_x(),
                 max_x: element.border_rect.max_x(),
             });
@@ -672,6 +788,33 @@ fn apply_tab_drag_to_element(element: &mut ComputedElement, dragged_idx: usize, 
         }
     }
     false
+}
+
+fn apply_group_drag_to_element(
+    element: &mut ComputedElement,
+    dragged_group: usize,
+    member_tabs: &HashSet<usize>,
+    dx: f32,
+) {
+    let matches = match &element.item_type {
+        Some(UIItemType::TabBar(TabBarItem::TabGroup { group_idx })) => {
+            *group_idx == dragged_group
+        }
+        Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. })) => member_tabs.contains(tab_idx),
+        _ => false,
+    };
+    if matches {
+        if dx != 0. {
+            element.translate(euclid::vec2(dx, 0.));
+        }
+        element.offset_zindex(DRAGGED_TAB_ZINDEX_OFFSET);
+        return;
+    }
+    if let ComputedElementContent::Children(kids) = &mut element.content {
+        for kid in kids {
+            apply_group_drag_to_element(kid, dragged_group, member_tabs, dx);
+        }
+    }
 }
 
 impl DecoCorner {
@@ -1200,6 +1343,75 @@ impl crate::TermWindow {
                                 .into(),
                         })
                     }),
+                TabBarItem::TabGroup { .. } => {
+                    let chip_bg = item
+                        .group_color
+                        .unwrap_or_else(|| SrgbaTuple(0.0, 0.478, 1.0, 1.0));
+                    let chip_fg = group_chip_contrast_fg(chip_bg);
+                    let chip_hover_bg = chip_bg.interpolate(SrgbaTuple(1.0, 1.0, 1.0, 1.0), 0.18);
+                    let chip_radius = Dimension::Pixels(
+                        (metrics.cell_size.height as f32 * 0.30).round().max(3.),
+                    );
+                    let bg_lin = chip_bg.to_linear();
+                    let hover_bg_lin = chip_hover_bg.to_linear();
+                    element
+                        .vertical_align(VerticalAlign::Middle)
+                        .item_type(UIItemType::TabBar(item.item.clone()))
+                        .margin(if is_bottom {
+                            BoxDimension {
+                                left: Dimension::Cells(0.),
+                                right: Dimension::Cells(0.),
+                                top: Dimension::Cells(0.18),
+                                bottom: Dimension::Cells(0.28),
+                            }
+                        } else {
+                            BoxDimension {
+                                left: Dimension::Cells(0.),
+                                right: Dimension::Cells(0.),
+                                top: Dimension::Cells(0.28),
+                                bottom: Dimension::Cells(0.18),
+                            }
+                        })
+                        .padding(BoxDimension {
+                            left: Dimension::Cells(0.5),
+                            right: Dimension::Cells(0.5),
+                            top: Dimension::Cells(0.12),
+                            bottom: Dimension::Cells(0.12),
+                        })
+                        .border(BoxDimension::new(Dimension::Pixels(border_width)))
+                        .border_corners(Some(Corners {
+                            top_left: SizedPoly {
+                                width: chip_radius,
+                                height: chip_radius,
+                                poly: TOP_LEFT_ROUNDED_CORNER,
+                            },
+                            top_right: SizedPoly {
+                                width: chip_radius,
+                                height: chip_radius,
+                                poly: TOP_RIGHT_ROUNDED_CORNER,
+                            },
+                            bottom_left: SizedPoly {
+                                width: chip_radius,
+                                height: chip_radius,
+                                poly: BOTTOM_LEFT_ROUNDED_CORNER,
+                            },
+                            bottom_right: SizedPoly {
+                                width: chip_radius,
+                                height: chip_radius,
+                                poly: BOTTOM_RIGHT_ROUNDED_CORNER,
+                            },
+                        }))
+                        .colors(ElementColors {
+                            border: BorderColor::new(bg_lin),
+                            bg: bg_lin.into(),
+                            text: chip_fg.to_linear().into(),
+                        })
+                        .hover_colors(Some(ElementColors {
+                            border: BorderColor::new(hover_bg_lin),
+                            bg: hover_bg_lin.into(),
+                            text: chip_fg.to_linear().into(),
+                        }))
+                }
                 TabBarItem::WindowButton(button) => window_button_element(
                     button,
                     self.window_state.contains(window::WindowState::MAXIMIZED),
@@ -1223,15 +1435,33 @@ impl crate::TermWindow {
         let has_zones =
             zone_layout.pinned_divider_x.is_some() || zone_layout.shelved_divider_x.is_some();
         let (mut last_pinned_idx, mut last_normal_idx, mut last_shelved_idx) = (None, None, None);
-        if has_zones {
-            for item in items {
-                if let TabBarItem::Tab { tab_idx, .. } = item.item {
+        let mut group_tail_tabs: HashSet<usize> = HashSet::new();
+        let mut before_group_chip_tabs: HashSet<usize> = HashSet::new();
+        let mut prev_tab_in_normal: Option<usize> = None;
+        for item in items {
+            match item.item {
+                TabBarItem::Tab { tab_idx, .. } => {
                     match item.zone {
                         mux::tab::TabZone::Pinned => last_pinned_idx = Some(tab_idx),
-                        mux::tab::TabZone::Normal => last_normal_idx = Some(tab_idx),
+                        mux::tab::TabZone::Normal => {
+                            last_normal_idx = Some(tab_idx);
+                            prev_tab_in_normal = Some(tab_idx);
+                        }
                         mux::tab::TabZone::Shelved => last_shelved_idx = Some(tab_idx),
                     }
                 }
+                TabBarItem::TabGroup { .. } => {
+                    if let Some(prev_idx) = prev_tab_in_normal {
+                        before_group_chip_tabs.insert(prev_idx);
+                    }
+                    prev_tab_in_normal = None;
+                }
+                _ => {}
+            }
+        }
+        for grp in self.tab_bar.groups() {
+            if !grp.collapsed {
+                group_tail_tabs.insert(grp.last_tab_idx);
             }
         }
         let make_spacer = |px: f32| {
@@ -1244,6 +1474,8 @@ impl crate::TermWindow {
         let mut seen_pinned = false;
         let mut emitted_pinned_gap = false;
         let mut emitted_shelved_gap = false;
+        let mut seen_normal_unit = false;
+        let mut prev_normal_was_group = false;
 
         for item in items {
             match item.item {
@@ -1271,12 +1503,48 @@ impl crate::TermWindow {
                         right_eles.push(item_to_elem(item))
                     }
                 }
+                TabBarItem::TabGroup { .. } => {
+                    if seen_pinned && !emitted_pinned_gap && zone_layout.pinned_gap_px > 0. {
+                        left_eles.push(make_spacer(zone_layout.pinned_gap_px));
+                        emitted_pinned_gap = true;
+                    }
+                    if seen_normal_unit && zone_layout.group_gap_px > 0. {
+                        left_eles.push(make_spacer(zone_layout.group_gap_px));
+                    }
+                    let chip_width = item.allocated_width_px.unwrap_or(0.);
+                    if chip_width <= 0. {
+                        continue;
+                    }
+                    let (border_px, pad_px) = layout.chrome(chip_width);
+                    let content_width = layout.content_width(chip_width);
+                    let mut elem = item_to_elem(item);
+                    elem.border.left = Dimension::Pixels(border_px);
+                    elem.border.right = Dimension::Pixels(border_px);
+                    elem.padding.left = Dimension::Pixels(pad_px);
+                    elem.padding.right = Dimension::Pixels(pad_px);
+                    elem.max_width = Some(Dimension::Pixels(chip_width));
+                    elem.min_width = Some(Dimension::Pixels(content_width));
+                    left_eles.push(elem);
+                    seen_normal_unit = true;
+                    prev_normal_was_group = true;
+                }
                 TabBarItem::Tab { tab_idx, active } => {
                     if item.zone == mux::tab::TabZone::Pinned {
                         seen_pinned = true;
                     } else if seen_pinned && !emitted_pinned_gap && zone_layout.pinned_gap_px > 0. {
                         left_eles.push(make_spacer(zone_layout.pinned_gap_px));
                         emitted_pinned_gap = true;
+                    }
+                    if item.zone == mux::tab::TabZone::Normal {
+                        if item.group_idx.is_none()
+                            && seen_normal_unit
+                            && prev_normal_was_group
+                            && zone_layout.group_gap_px > 0.
+                        {
+                            left_eles.push(make_spacer(zone_layout.group_gap_px));
+                        }
+                        seen_normal_unit = true;
+                        prev_normal_was_group = item.group_idx.is_some();
                     }
                     if item.zone == mux::tab::TabZone::Shelved && !emitted_shelved_gap {
                         let gap = zone_layout.shelved_spacer_px + zone_layout.shelved_gap_px;
@@ -1317,9 +1585,11 @@ impl crate::TermWindow {
                         mux::tab::TabZone::Normal => last_normal_idx == Some(tab_idx),
                         mux::tab::TabZone::Shelved => last_shelved_idx == Some(tab_idx),
                     };
-                    if has_zones && !active && is_zone_tail {
-                        // Drop the trailing intra-zone border so the zone
-                        // boundary shows only the centered zone divider.
+                    let drop_right_border = (has_zones && is_zone_tail)
+                        || group_tail_tabs.contains(&tab_idx)
+                        || before_group_chip_tabs.contains(&tab_idx);
+                    if !active && drop_right_border {
+                        // Drop trailing border at zone or group boundaries.
                         elem.colors.border.right = elem.colors.border.left;
                         if let Some(hover) = &mut elem.hover_colors {
                             hover.border.right = hover.border.left;
@@ -1434,22 +1704,96 @@ impl crate::TermWindow {
         Ok(computed)
     }
 
-    fn fancy_tab_drag_visual(&self, computed: &ComputedElement) -> Option<(usize, f32)> {
+    fn fancy_tab_drag_visual(&self, computed: &ComputedElement) -> Option<FancyDragVisual> {
         let drag = self.tab_drag.as_ref().filter(|d| d.active)?;
-        let (cur_idx, zone_start, zone_end) = {
-            let mux = Mux::get();
-            let window = mux.get_window(self.mux_window_id)?;
-            let idx = window.get_tab_idx_for_id(drag.tab_id)?;
-            let zone = window.get_tab_at_idx(idx)?.get_zone();
-            let (start, end) = window.zone_bounds(zone);
-            (idx, start, end)
-        };
-        let mut slots = collect_fancy_tab_slots(computed);
-        slots.retain(|slot| slot.tab_idx >= zone_start && slot.tab_idx < zone_end);
-        let cur_pos = slots.iter().position(|slot| slot.tab_idx == cur_idx)?;
-        let visual_min = tab_drag_visual_min(&slots, cur_pos, drag.current_x, drag.grab_offset_x)?;
-        let dx = (visual_min - slots[cur_pos].min_x).round();
-        Some((cur_idx, dx))
+        match &drag.kind {
+            TabDragKind::Tab { tab_id, .. } => {
+                let (cur_idx, zone_start, zone_end) = {
+                    let mux = Mux::get();
+                    let window = mux.get_window(self.mux_window_id)?;
+                    let idx = window.get_tab_idx_for_id(*tab_id)?;
+                    let zone = window.get_tab_at_idx(idx)?.get_zone();
+                    let (start, end) = window.zone_bounds(zone);
+                    (idx, start, end)
+                };
+                let mut slots = collect_fancy_tab_slots(computed);
+                slots.retain(|slot| slot.tab_idx >= zone_start && slot.tab_idx < zone_end);
+                // Clamp within the full Normal strip (including group chips) when in Normal.
+                let cur_pos = slots.iter().position(|slot| slot.tab_idx == cur_idx)?;
+                let mut strip_min = slots.first()?.min_x;
+                let mut strip_max = slots.last()?.max_x;
+                if let Some(window) = Mux::get().get_window(self.mux_window_id) {
+                    if window
+                        .get_tab_at_idx(cur_idx)
+                        .is_some_and(|t| t.get_zone() == mux::tab::TabZone::Normal)
+                    {
+                        for chip in collect_fancy_group_chips(computed) {
+                            strip_min = strip_min.min(chip.min_x);
+                            strip_max = strip_max.max(chip.max_x);
+                        }
+                    }
+                }
+                let drag_w = (slots[cur_pos].max_x - slots[cur_pos].min_x).max(0.0);
+                let clamped_grab = drag.grab_offset_x.clamp(0.0, drag_w);
+                let max_min = (strip_max - drag_w).max(strip_min);
+                let visual_min = (drag.current_x - clamped_grab).clamp(strip_min, max_min);
+                let dx = (visual_min - slots[cur_pos].min_x).round();
+                Some(FancyDragVisual::Tab {
+                    tab_idx: cur_idx,
+                    dx,
+                })
+            }
+            TabDragKind::Group { group_id, .. } => {
+                let group_idx = self
+                    .tab_bar
+                    .groups()
+                    .iter()
+                    .position(|g| g.id == *group_id)?;
+                let grp = self.tab_bar.group(group_idx)?;
+                let chips = collect_fancy_group_chips(computed);
+                let tab_slots = collect_fancy_tab_slots(computed);
+                let chip = chips.iter().find(|c| c.group_idx == group_idx)?;
+                let mut block_min = chip.min_x;
+                let mut block_max = chip.max_x;
+                let mut member_tabs = HashSet::new();
+                if !grp.collapsed {
+                    for &tidx in &grp.tab_indices {
+                        member_tabs.insert(tidx);
+                        if let Some(s) = tab_slots.iter().find(|s| s.tab_idx == tidx) {
+                            block_min = block_min.min(s.min_x);
+                            block_max = block_max.max(s.max_x);
+                        }
+                    }
+                }
+                let (n_start, n_end) = {
+                    let mux = Mux::get();
+                    let window = mux.get_window(self.mux_window_id)?;
+                    window.zone_bounds(mux::tab::TabZone::Normal)
+                };
+                let mut strip_min = block_min;
+                let mut strip_max = block_max;
+                for c in &chips {
+                    strip_min = strip_min.min(c.min_x);
+                    strip_max = strip_max.max(c.max_x);
+                }
+                for s in &tab_slots {
+                    if s.tab_idx >= n_start && s.tab_idx < n_end {
+                        strip_min = strip_min.min(s.min_x);
+                        strip_max = strip_max.max(s.max_x);
+                    }
+                }
+                let block_w = (block_max - block_min).max(0.0);
+                let clamped_grab = drag.grab_offset_x.clamp(0.0, block_w);
+                let max_min = (strip_max - block_w).max(strip_min);
+                let visual_min = (drag.current_x - clamped_grab).clamp(strip_min, max_min);
+                let dx = (visual_min - block_min).round();
+                Some(FancyDragVisual::Group {
+                    group_idx,
+                    member_tabs,
+                    dx,
+                })
+            }
+        }
     }
 
     pub fn paint_fancy_tab_bar(&self) -> anyhow::Result<Vec<UIItem>> {
@@ -1459,27 +1803,41 @@ impl crate::TermWindow {
         let ui_items = computed.ui_items_with_hover(|element| self.is_element_hovered(element));
 
         let gl_state = self.render_state.as_ref().unwrap();
-        if let Some((dragged_idx, dx)) = self.fancy_tab_drag_visual(computed) {
-            let mut staged = computed.clone();
-            apply_tab_drag_to_element(&mut staged, dragged_idx, dx);
-            self.render_element(&staged, gl_state, None)?;
-            self.paint_tab_bar_decorations(&staged, gl_state, Some(dragged_idx))?;
-        } else {
-            self.render_element(&computed, gl_state, None)?;
-            self.paint_tab_bar_decorations(computed, gl_state, None)?;
+        match self.fancy_tab_drag_visual(computed) {
+            Some(FancyDragVisual::Tab { tab_idx, dx }) => {
+                let mut staged = computed.clone();
+                apply_tab_drag_to_element(&mut staged, tab_idx, dx);
+                self.render_element(&staged, gl_state, None)?;
+                self.paint_tab_bar_decorations(&staged, gl_state, Some(tab_idx), None)?;
+            }
+            Some(FancyDragVisual::Group {
+                group_idx,
+                member_tabs,
+                dx,
+            }) => {
+                let mut staged = computed.clone();
+                apply_group_drag_to_element(&mut staged, group_idx, &member_tabs, dx);
+                self.render_element(&staged, gl_state, None)?;
+                self.paint_tab_bar_decorations(&staged, gl_state, None, Some(group_idx))?;
+            }
+            None => {
+                self.render_element(&computed, gl_state, None)?;
+                self.paint_tab_bar_decorations(computed, gl_state, None, None)?;
+            }
         }
 
         Ok(ui_items)
     }
 
-    /// Stroke the separator, the active-tab door and the waiting ring, glow
-    /// and indicator bar on a layer above the tab bar. Nothing here changes
-    /// the tab bar layout.
+    /// Stroke the separator, the active-tab door, expanded group rails and the
+    /// waiting ring, glow and indicator bar on a layer above the tab bar.
+    /// Nothing here changes the tab bar layout.
     fn paint_tab_bar_decorations(
         &self,
         computed: &ComputedElement,
         gl_state: &RenderState,
-        dragged_idx: Option<usize>,
+        dragged_tab: Option<usize>,
+        dragged_group: Option<usize>,
     ) -> anyhow::Result<()> {
         let colors = self
             .config
@@ -1492,33 +1850,48 @@ impl crate::TermWindow {
         let zone_layout = self.tab_bar.zone_layout();
         let has_dividers =
             zone_layout.pinned_divider_x.is_some() || zone_layout.shelved_divider_x.is_some();
+        let has_groups = !self.tab_bar.groups().is_empty();
         if active_edge.is_none()
             && !has_dividers
+            && !has_groups
             && !self.tab_bar.items().iter().any(|item| item.agent_waiting)
         {
             return Ok(());
         }
-        // Tab indices follow the order of tab entries. The decorative pass
-        // consumes those entries once, alongside the layout.
-        let tab_metadata: Vec<_> = self
+        // Key tab metadata by mux tab_idx because collapsed group members are
+        // omitted from `self.tab_bar.items()`.
+        let tab_metadata: HashMap<usize, (bool, Option<LinearRgba>, Option<usize>)> = self
             .tab_bar
             .items()
             .iter()
-            .filter(|item| matches!(item.item, TabBarItem::Tab { .. }))
-            .map(|item| {
-                (
-                    item.agent_waiting,
-                    item.accent.map(|color| color.to_linear()),
-                )
+            .filter_map(|item| match item.item {
+                TabBarItem::Tab { tab_idx, .. } => Some((
+                    tab_idx,
+                    (
+                        item.agent_waiting,
+                        item.accent.map(|color| color.to_linear()),
+                        item.group_idx,
+                    ),
+                )),
+                _ => None,
             })
             .collect();
+        let groups = self.tab_bar.groups();
         let mut tabs = vec![];
+        let mut group_spans: HashMap<usize, (f32, f32, LinearRgba, bool)> = HashMap::new();
         collect_tab_geoms(
             computed,
-            dragged_idx,
-            &|idx| tab_metadata.get(idx).copied().unwrap_or_default(),
+            dragged_tab,
+            dragged_group,
+            &|idx| tab_metadata.get(&idx).copied().unwrap_or((false, None, None)),
+            &|g_idx| {
+                groups
+                    .get(g_idx)
+                    .map(|g| (g.agent_waiting, g.color.to_linear(), g.collapsed))
+            },
             &|e| self.tab_fill(e),
             &mut tabs,
+            &mut group_spans,
         );
         let font = self.fonts.title_font()?;
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
@@ -1548,8 +1921,17 @@ impl crate::TermWindow {
             at_bottom: self.config.tab_bar_at_bottom,
         };
 
-        let (mut base_decos, dragged_decos) =
+        let (mut base_decos, mut dragged_decos) =
             tab_bar_decorations_layered(computed.bounds, &tabs, &style);
+        // Continuous far-edge colored rails for expanded tab groups.
+        for (_, (min_x, max_x, color, is_dragged)) in group_spans {
+            let rail = group_rail_rect(computed.bounds, min_x, max_x, style.at_bottom, scale);
+            if is_dragged {
+                push_rect(&mut dragged_decos, rail, color);
+            } else {
+                push_rect(&mut base_decos, rail, color);
+            }
+        }
         let divider_color = zone_divider_color(&colors);
         for div_x in [zone_layout.pinned_divider_x, zone_layout.shelved_divider_x]
             .iter()
@@ -2344,5 +2726,79 @@ mod decoration_tests {
         let light_edge = light.inactive_tab_edge().to_linear();
         let light_div = zone_divider_color(&light);
         assert!(light_div.0 < light_edge.0 && light_div.1 < light_edge.1 && light_div.2 < light_edge.2);
+    }
+
+    #[test]
+    fn group_rail_runs_on_far_edge_and_group_drag_translates_chip_and_members() {
+        let bar = euclid::rect(0., 10., 1000., 30.);
+        // Bottom tab bar: rail hugs bar.max_y() (far edge, away from content).
+        let bottom_rail = group_rail_rect(bar, 120., 460., true, 1.0);
+        assert_eq!(bottom_rail.min_x(), 120.);
+        assert_eq!(bottom_rail.max_x(), 460.);
+        assert_eq!(bottom_rail.max_y(), bar.max_y());
+        assert_eq!(bottom_rail.height(), 3.);
+
+        // Top tab bar: rail hugs bar.min_y() (far edge).
+        let top_rail = group_rail_rect(bar, 120., 460., false, 1.0);
+        assert_eq!(top_rail.min_y(), bar.min_y());
+        assert_eq!(top_rail.height(), 3.);
+
+        // Group drag translates chip + member tabs and lifts zindex, leaving outsiders intact.
+        let elem = |bounds: RectF, item_type: Option<UIItemType>| ComputedElement {
+            item_type,
+            zindex: 11,
+            bounds,
+            border_rect: bounds,
+            border: PixelDimension::default(),
+            border_corners: None,
+            colors: ElementColors::default(),
+            hover_colors: None,
+            hover_overlay: None,
+            reveal_on_parent_hover: false,
+            padding: bounds,
+            content_rect: bounds,
+            baseline: 0.,
+            content: ComputedElementContent::Text(vec![]),
+        };
+        let mut root = ComputedElement {
+            item_type: None,
+            zindex: 10,
+            bounds: bar,
+            border_rect: bar,
+            border: PixelDimension::default(),
+            border_corners: None,
+            colors: ElementColors::default(),
+            hover_colors: None,
+            hover_overlay: None,
+            reveal_on_parent_hover: false,
+            padding: bar,
+            content_rect: bar,
+            baseline: 0.,
+            content: ComputedElementContent::Children(vec![
+                elem(
+                    euclid::rect(10., 10., 100., 30.),
+                    Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx: 0, active: false })),
+                ),
+                elem(
+                    euclid::rect(116., 10., 44., 30.),
+                    Some(UIItemType::TabBar(TabBarItem::TabGroup { group_idx: 0 })),
+                ),
+                elem(
+                    euclid::rect(160., 10., 100., 30.),
+                    Some(UIItemType::TabBar(TabBarItem::Tab { tab_idx: 1, active: true })),
+                ),
+            ]),
+        };
+        let members: HashSet<usize> = [1usize].iter().copied().collect();
+        apply_group_drag_to_element(&mut root, 0, &members, -30.);
+        let ComputedElementContent::Children(kids) = &root.content else {
+            panic!("expected children");
+        };
+        assert_eq!(kids[0].border_rect.min_x(), 10.);
+        assert_eq!(kids[0].zindex, 11);
+        assert_eq!(kids[1].border_rect.min_x(), 86.);
+        assert_eq!(kids[1].zindex, 11 + DRAGGED_TAB_ZINDEX_OFFSET);
+        assert_eq!(kids[2].border_rect.min_x(), 130.);
+        assert_eq!(kids[2].zindex, 11 + DRAGGED_TAB_ZINDEX_OFFSET);
     }
 }

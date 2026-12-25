@@ -390,6 +390,9 @@ lazy_static::lazy_static! {
     static ref MUX: Mutex<Option<Arc<Mux>>> = Mutex::new(None);
 }
 
+#[cfg(test)]
+pub(crate) static TEST_MUX_LOCK: Mutex<()> = Mutex::new(());
+
 pub struct MuxWindowBuilder {
     window_id: WindowId,
     activity: Option<Activity>,
@@ -967,7 +970,202 @@ impl Mux {
                 self.sync_pinned_tabs_in_window(window_id);
             }
         }
+        self.schedule_live_session_sync();
         Ok(())
+    }
+
+    /// Create a Chrome-style tab group in `window_id` for the specified Normal tabs.
+    pub fn create_tab_group(
+        &self,
+        window_id: WindowId,
+        tab_ids: &[TabId],
+        title: String,
+        color: String,
+    ) -> anyhow::Result<tab::TabGroup> {
+        let group = {
+            let mut window = self
+                .get_window_mut(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.create_group(tab_ids, title, color, None)?
+        };
+        self.schedule_live_session_sync();
+        Ok(group)
+    }
+
+    /// Add `tab_id` into `group_id` within its containing window.
+    pub fn add_tab_to_group(
+        &self,
+        tab_id: TabId,
+        group_id: &str,
+        insert_at_idx: Option<usize>,
+    ) -> anyhow::Result<()> {
+        let window_id = self
+            .window_containing_tab(tab_id)
+            .ok_or_else(|| anyhow!("tab {tab_id} is not in any window"))?;
+        {
+            let mut window = self
+                .get_window_mut(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.add_tab_to_group(tab_id, group_id, insert_at_idx)?;
+        }
+        self.schedule_live_session_sync();
+        Ok(())
+    }
+
+    /// Remove `tab_id` from its tab group (pruning the group if it becomes empty).
+    pub fn remove_tab_from_group(&self, tab_id: TabId) -> anyhow::Result<bool> {
+        let Some(window_id) = self.window_containing_tab(tab_id) else {
+            return Ok(false);
+        };
+        let changed = {
+            let mut window = self
+                .get_window_mut(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.remove_tab_from_group(tab_id)
+        };
+        if changed {
+            self.schedule_live_session_sync();
+        }
+        Ok(changed)
+    }
+
+    /// Update a tab group's title and/or color.
+    pub fn update_tab_group(
+        &self,
+        window_id: WindowId,
+        group_id: &str,
+        title: Option<String>,
+        color: Option<String>,
+    ) -> anyhow::Result<tab::TabGroup> {
+        let updated = {
+            let mut window = self
+                .get_window_mut(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.update_group(group_id, title, color)?
+        };
+        self.schedule_live_session_sync();
+        Ok(updated)
+    }
+
+    /// Collapse or expand `group_id`. Returns `Ok(false)` when collapsing is
+    /// refused because the group holds the active tab and no other visible tab
+    /// exists in `window_id`.
+    pub fn set_tab_group_collapsed(
+        &self,
+        window_id: WindowId,
+        group_id: &str,
+        collapsed: bool,
+    ) -> anyhow::Result<bool> {
+        let ok = {
+            let mut window = self
+                .get_window_mut(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.set_group_collapsed(group_id, collapsed)?
+        };
+        if ok {
+            self.schedule_live_session_sync();
+        }
+        Ok(ok)
+    }
+
+    /// Dissolve `group_id`, keeping its member tabs in place as ungrouped tabs.
+    pub fn ungroup_tabs(&self, window_id: WindowId, group_id: &str) -> anyhow::Result<bool> {
+        let changed = {
+            let mut window = self
+                .get_window_mut(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.ungroup(group_id)
+        };
+        if changed {
+            self.schedule_live_session_sync();
+        }
+        Ok(changed)
+    }
+
+    /// Snapshot an entire tab group as a single `ClosedEntry::Group` onto the
+    /// recovery stack, then close all tabs in the group.
+    pub fn close_tab_group(&self, window_id: WindowId, group_id: &str) -> anyhow::Result<usize> {
+        let tab_ids: Vec<TabId> = {
+            let window = self
+                .get_window(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.group_tab_ids(group_id)
+        };
+        if tab_ids.is_empty() {
+            return Ok(0);
+        }
+        self.record_closing_group(window_id, group_id);
+        let closed = tab_ids.len();
+        for tab_id in tab_ids {
+            self.remove_tab_internal(tab_id);
+        }
+        self.prune_dead_windows();
+        self.schedule_live_session_sync();
+        Ok(closed)
+    }
+
+    /// Hot-migrate all live tabs in `group_id` into a newly created window
+    /// without restarting any terminal or agent process. Returns `Ok(None)`
+    /// when `group_id` holds every tab in `window_id` (refusing to leave an
+    /// empty source window).
+    pub fn move_group_to_new_window(
+        &self,
+        window_id: WindowId,
+        group_id: &str,
+    ) -> anyhow::Result<Option<WindowId>> {
+        let workspace = {
+            let window = self
+                .get_window(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            if window.get_group(group_id).is_none() {
+                anyhow::bail!("tab group {group_id:?} not found in window {window_id}");
+            }
+            let member_count = window.group_tab_ids(group_id).len();
+            if member_count == 0 || member_count >= window.count_tabs() {
+                return Ok(None);
+            }
+            window.get_workspace().to_string()
+        };
+
+        let taken = {
+            let mut window = self
+                .get_window_mut(window_id)
+                .ok_or_else(|| anyhow!("window {window_id} not found"))?;
+            window.take_group(group_id)
+        };
+        let Some((mut group, tabs, rel_active)) = taken else {
+            return Ok(None);
+        };
+        // The transferred group is the only content in the new window, so it
+        // must be expanded to keep its active tab visible.
+        group.collapsed = false;
+
+        let new_window_builder = self.new_empty_window(Some(workspace), None);
+        let new_window_id = *new_window_builder;
+        {
+            let mut new_win = self
+                .get_window_mut(new_window_id)
+                .ok_or_else(|| anyhow!("failed to access newly created window {new_window_id}"))?;
+            new_win.insert_group_meta(group);
+            for tab in &tabs {
+                new_win.push_tab(tab);
+            }
+            if !tabs.is_empty() {
+                let target_active = rel_active.min(tabs.len() - 1);
+                new_win.set_active_tab_idx_without_saving(target_active);
+            }
+        }
+        drop(new_window_builder);
+        for tab in &tabs {
+            self.notify(MuxNotification::TabAddedToWindow {
+                tab_id: tab.tab_id(),
+                window_id: new_window_id,
+            });
+        }
+        self.recompute_pane_count();
+        self.notify(MuxNotification::WindowActivationRequested(new_window_id));
+        self.schedule_live_session_sync();
+        Ok(Some(new_window_id))
     }
 
     /// Explicitly close a tab and remove its persistent pin entry when pinned.

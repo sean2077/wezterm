@@ -132,6 +132,9 @@ pub struct TabState {
     /// Stable pin identifier when `zone == TabZone::Pinned`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_id: Option<String>,
+    /// Optional Chrome-style tab group identifier (only valid when `zone == TabZone::Normal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     /// Optional tab metadata (for example tab color mark).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, String>,
@@ -146,6 +149,9 @@ pub struct WindowState {
     pub workspace: String,
     pub active_tab: usize,
     pub tabs: Vec<TabState>,
+    /// Chrome-style tab groups in this window, in tab bar order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::tab::TabGroup>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -623,8 +629,10 @@ mod tests {
                     zoomed: false,
                     zone: TabZone::Normal,
                     pin_id: None,
+                    group_id: None,
                     meta: BTreeMap::new(),
                 }],
+                groups: Vec::new(),
             }],
         };
         let encoded = serde_json::to_string(&state).unwrap();
@@ -1995,6 +2003,7 @@ pub(crate) fn snapshot_tab_state(tab: &Arc<Tab>, skipped: &mut usize) -> Option<
             false,
         ),
     };
+    let zone = tab.get_zone();
     Some(TabState {
         title,
         pane: None,
@@ -2002,8 +2011,13 @@ pub(crate) fn snapshot_tab_state(tab: &Arc<Tab>, skipped: &mut usize) -> Option<
         layout,
         active_pane,
         zoomed,
-        zone: tab.get_zone(),
+        zone,
         pin_id: tab.get_pin_id(),
+        group_id: if zone == TabZone::Normal {
+            tab.get_group_id()
+        } else {
+            None
+        },
         meta: tab.copy_meta(),
     })
 }
@@ -2075,6 +2089,11 @@ pub(crate) async fn restore_tab_into_window(
     tab.set_title(&saved_tab.title);
     tab.set_zone_raw(saved_tab.zone);
     tab.set_pin_id(saved_tab.pin_id.clone());
+    tab.set_group_id_raw(if saved_tab.zone == TabZone::Normal {
+        saved_tab.group_id.clone()
+    } else {
+        None
+    });
     if !saved_tab.meta.is_empty() {
         tab.replace_meta(saved_tab.meta.clone());
     }
@@ -2157,12 +2176,22 @@ impl Mux {
             if tabs.is_empty() {
                 continue;
             }
+            let referenced_groups: std::collections::HashSet<&str> = tabs
+                .iter()
+                .filter_map(|t| t.group_id.as_deref())
+                .collect();
+            let groups = window
+                .ordered_groups()
+                .into_iter()
+                .filter(|g| referenced_groups.contains(g.id.as_str()))
+                .collect();
             state.windows.push(WindowState {
                 workspace: window.get_workspace().to_string(),
                 // Pruning can drop or reorder tabs; prefer the saved position
                 // of the active tab, then clamp into the surviving range.
                 active_tab: saved_active_tab.unwrap_or_else(|| active_tab_idx.min(tabs.len() - 1)),
                 tabs,
+                groups,
             });
         }
 
@@ -2335,6 +2364,9 @@ impl Mux {
                 summary.replaced = true;
             }
             if let Some(mut window) = self.get_window_mut(window_id) {
+                for group in &saved_window.groups {
+                    window.insert_group_meta(group.clone());
+                }
                 window.normalize_zone_order();
             }
             self.adopt_restored_pin_leases(window_id);

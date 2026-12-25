@@ -73,6 +73,32 @@ pub fn confirm_close_pinned_tab(
     Ok(())
 }
 
+pub fn confirm_close_tab_group(
+    group_id: String,
+    group_label: String,
+    tab_count: usize,
+    mut term: TermWizTerminal,
+    mux_window_id: WindowId,
+    tab_id: TabId,
+    window: ::window::Window,
+) -> anyhow::Result<()> {
+    let prompt = if group_label.trim().is_empty() {
+        format!("🛑 Really close this tab group ({tab_count} tabs)?")
+    } else {
+        format!("🛑 Really close tab group \"{group_label}\" ({tab_count} tabs)?")
+    };
+    if confirm::run_confirmation(&prompt, &mut term)? {
+        promise::spawn::spawn_into_main_thread(async move {
+            let mux = Mux::get();
+            let _ = mux.close_tab_group(mux_window_id, &group_id);
+        })
+        .detach();
+    }
+    TermWindow::schedule_cancel_overlay(window, tab_id, None);
+
+    Ok(())
+}
+
 pub fn confirm_close_window(
     mut term: TermWizTerminal,
     mux_window_id: WindowId,

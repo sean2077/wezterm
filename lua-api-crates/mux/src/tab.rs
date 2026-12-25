@@ -67,6 +67,46 @@ impl UserData for MuxTab {
             let tab = this.resolve(&mux)?;
             Ok(tab.get_pin_id())
         });
+        methods.add_method("get_group_id", |_, this, _: ()| {
+            let mux = get_mux()?;
+            let tab = this.resolve(&mux)?;
+            Ok(tab.get_group_id())
+        });
+        methods.add_method("get_group", |lua, this, _: ()| {
+            let mux = get_mux()?;
+            let tab = this.resolve(&mux)?;
+            let Some(window_id) = mux.window_containing_tab(this.0) else {
+                return Ok(mlua::Value::Nil);
+            };
+            let Some(window) = mux.get_window(window_id) else {
+                return Ok(mlua::Value::Nil);
+            };
+            let Some(group) = window.tab_group(&tab) else {
+                return Ok(mlua::Value::Nil);
+            };
+            let tbl = lua.create_table()?;
+            tbl.set("id", group.id)?;
+            tbl.set("title", group.title)?;
+            tbl.set("color", group.color)?;
+            tbl.set("collapsed", group.collapsed)?;
+            Ok(mlua::Value::Table(tbl))
+        });
+        methods.add_method(
+            "set_group",
+            |_, this, (group_id, insert_at_idx): (Option<String>, Option<usize>)| {
+                let mux = get_mux()?;
+                match group_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(gid) => mux
+                        .add_tab_to_group(this.0, gid, insert_at_idx)
+                        .map_err(mlua::Error::external),
+                    None => {
+                        mux.remove_tab_from_group(this.0)
+                            .map_err(mlua::Error::external)?;
+                        Ok(())
+                    }
+                }
+            },
+        );
         methods.add_method("get_meta", |_, this, key: String| {
             let mux = get_mux()?;
             let tab = this.resolve(&mux)?;

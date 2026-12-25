@@ -46,6 +46,7 @@
 | escape-parser: accept omitted params with ';' in DECSTBM and DECSLRM | 自用（可提交上游） | — | 上游支持 `CSI ; r` / `CSI a ; r` 与 `CSI ; s` / `CSI a ; s` 后可删 |
 | mux/gui: 3-zone pinned/shelved tabs, hover tooltip, and single-instance pin leases | 自用 | — | 上游提供等价的固定/搁置标签分区、悬浮详情卡片与持久租约恢复后可删 |
 | mux/gui: Chrome-style closed-tab/window LIFO recovery stack and crash auto-snapshot | 自用 | — | 上游提供跨重启关闭标签/窗口历史恢复栈与崩溃自动快照后可删 |
+| mux/gui: Chrome-style collapsible tab groups in Normal zone | 自用 | — | 上游提供等价的可折叠彩色标签组、组拖拽、整组关闭恢复与跨窗热迁移后可删 |
 
 box model 末字丢失：`compute_element` 只保留放得下的字形，内容框宽度 = 这些字形 advance 从 0 累加的和；`render_element` 再从内容框（平移后的）原点逐个累加同一组 advance，并用严格的 `pos_x + advance > max_x` 截断。两次 f32 累加顺序不同，advance 不是 1/64 整数倍时（彩色 emoji 被缩放进格子，例如 LXGW 缺 `✳` 时回退到 Noto Color Emoji），最后一个字形会超出 1 ulp，被整个丢掉。表现为标签栏标题末字（如 `✳ 服务状态` 显示成 `✳ 服务状`）偶发消失，没有省略号，并随 tab 的 x 坐标变化时有时无。绘制阶段只会拿到测量阶段已接受的格子，所以这条比较只用于防漂移；补丁改为允许 0.5px 余量（`paint_overflows`，单测 `paint_overflow_tests` 用 144 DPI 下 `✳ 服务状态` 量级的 advance 复现了旧比较丢字）。
 
@@ -166,6 +167,19 @@ Agent 集成通过通用 user vars 完成：`agent.name`（如 `agy`）、`agent
 - **Lua 恢复与历史选择器接口（`MuxWindow:reopen_closed()` / `reopen_closed_by_id(id)` / `closed_history_list()` / `closed_history_count()`）**：不改 codec 协议（不升 `CODEC_VERSION`）。弹出栈顶或指定 ID 记录：
   - `Tab`：恢复到当前窗口对应分区内的原索引并激活（若为单 tab 窗口关闭且当前窗口仅剩 1 个空闲普通空 tab，则原地替换该空 tab）；若原为 `Pinned`，重新分配 `pin_id` 并同步 `pinned-tabs.json`；
   - `Window`：若当前窗口仅剩 1 个空闲普通空 tab（不计 Pinned，单 pane、无手动标题、无活跃 agent、前台为空闲 shell），直接恢复到当前窗口并替换该空 tab（保留已有 Pinned）；否则（当前窗口已有多个非 Pinned 标签或有运行中程序且待恢复 ≥ 2 个 tab）新开独立窗口恢复并聚焦；若全部恢复失败则将记录压回栈顶避免丢失。
+
+## Chrome 风格可折叠 Tab 组（自用）
+
+- **数据模型与不变量（`mux/src/tab.rs`、`mux/src/window.rs`、`mux/src/lib.rs`）**：新增 `TabGroup { id, title, color, collapsed }`，仅存在于 `Normal` 区（`[Pinned][Normal(含分组)][Shelved]`）。将标签 Pin 或 Shelve 时自动移出组；组内所有标签始终保持连续槽位，最后一个标签离开或关闭时自动清理空组，允许单标签组。活动标签永不隐藏在折叠组内：折叠含活动标签的组时切向相邻可见标签（全窗无其他可见标签则拒绝折叠返回 `false`）；显式激活折叠组内标签（`Alt+1..9`、`Ctrl+Shift+J`、`Tab:activate()`、Tab Navigator、通知点击）自动展开该组；`Ctrl+Tab` 与鼠标滚轮切换跳过折叠组，关闭当前标签回退最近活跃标签时优先回退可见标签。不改动 codec 协议（`CODEC_VERSION` 保持 49），Quake 与主窗口均可使用。
+- **视觉呈现与布局（`wezterm-gui/src/tabbar.rs`、`fancy_tab_bar.rs`、`tab_tooltip.rs`）**：
+  - 每个分组在左侧渲染紧凑彩色圆角胶囊头（自动按 WCAG 亮度选深/浅文字色）：展开态显示组名（匿名组显示 `●`）；折叠态隐藏组内标签释放均宽份额，胶囊显示 `组名 (N)` / `● (N)` 并聚合组内最高优先级 Agent 徽章（`🔔 > ⏳ > ⚠ > ✅`），有等待态 pane 时胶囊点亮 `waiting_tab_edge` 等待环；
+  - 展开态在远离终端内容一侧（底部标签栏即最底边，顶部标签栏即最顶边）于 zindex 20 绘制连续组色粗条贯穿胶囊至组末标签；内容侧保持现有 Chrome 活动门框与全窗分隔线（组内标签的底色与 `U+001D` 强调色均取组色，退组后自动还原单标签色环）；
+  - 悬停组头胶囊约 280 ms 弹出 zindex 80 悬浮卡片（Lua `format-group-tooltip` 事件，含 Rust 兜底），列出组名、折叠态与组内全部成员标签及各自 Agent 状态。
+- **交互、拖拽与键位（`mouseevent.rs`、`termwindow/mod.rs`、`confirm_close_pane.rs`）**：
+  - 组头胶囊左键单击折叠/展开（拒绝时触发 `tab-bar-group-collapse-refused`）、右键触发 `tab-bar-group-click` 弹出管理菜单、中键忽略；
+  - 拖拽普通标签支持组内重排、左跨胶囊或右跨迟滞阈值进/出展开组、以及整块跳过已折叠胶囊不自动吸入；拖拽组头胶囊可将整组（胶囊 + 全部成员，无论展开或折叠）在 `Normal` 区整体平移重排并抬升至拖拽装饰层，`Esc` 取消并还原原槽位与原分组（含已解散的 1-tab 组）；`Ctrl+Shift+PageUp/PageDown`（`move_tab_relative_chrome`）与拖拽语义一致；
+  - `MuxWindow` 与 `MuxTab` 暴露完整 Lua API（`tab_groups`/`get_tab_group`/`create_tab_group`/`update_tab_group`/`set_tab_group_collapsed`/`ungroup_tabs`/`close_tab_group`/`move_group_to_new_window`，`tab:get_group`/`set_group`），`GuiWin:close_tab_group` 弹出原生确认浮层；`move_group_to_new_window` 支持无重启热迁移活进程到新窗（全窗仅该组时拒绝）。
+- **会话持久化与恢复栈（`session.rs`、`closed_tabs.rs`）**：`save-workspace`/`restore-workspace`（`WindowState.groups` + `TabState.group_id`，向后兼容旧快照）与 `live-sessions.json` 崩溃快照完整保留分组；关闭整组作为单条 `ClosedEntry::Group` 压入 `closed-tabs` LIFO 恢复栈一键还原；单关组内标签在 `ClosedEntry::Tab` 中记录原组快照，恢复时自动插回原组（组已消失则按原名/原色重建）。
 
 ## 日常维护入口
 
